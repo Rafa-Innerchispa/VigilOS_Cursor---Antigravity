@@ -3,6 +3,20 @@
 Esta carpeta es la **única** que debe abrirse en Cursor.  
 `VigilOS_Cloud` queda para Antigravity (puertos 8000 / 5173 / 8080).
 
+## Bases de datos (separadas — obligatorio)
+
+| Línea | Base de datos | Uso |
+|-------|----------------|-----|
+| **VigilOS_Cloud** (Antigravity) | Supabase `db.rbxfajwntdfluksybdhe...` | Producción demo Antigravity |
+| **VigilOS_Cursor** (Cursor) | `backend/vigilos_cursor.db` (local) | Desarrollo y pruebas |
+| **VigilOS_Cursor** (nube) | **Otro** proyecto Supabase | Deploy `vigilos-backend-cursor` |
+
+El backend **rechaza arrancar** si `DATABASE_URL` apunta al host de Antigravity.
+
+- Local: `DATABASE_URL=sqlite:///./vigilos_cursor.db`
+- Cloud Cursor: `gcloud run services replace backend/service.cursor.yaml`
+- **Nunca** reutilizar la URL de Supabase de `VigilOS_Cloud`.
+
 ## Flujo operativo (QR)
 
 ```text

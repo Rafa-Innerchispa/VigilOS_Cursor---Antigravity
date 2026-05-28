@@ -61,10 +61,13 @@ app.include_router(vision.router, prefix="/api/vision")
 
 @app.get("/health")
 async def health():
+    from database import database_info
+
     return {
         "status": "ok",
         "version": "1.0.0",
-        "proyecto": "VigilOS_Cloud",
+        "proyecto": "VigilOS_Cursor",
+        "database": database_info(),
         "services": {
             "bright_data": "activo" if os.getenv("BRIGHT_DATA_TOKEN") else "sin_token",
             "gemini": "activo" if os.getenv("GEMINI_API_KEY") else "sin_api_key",

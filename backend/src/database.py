@@ -1,21 +1,41 @@
-import os
 import logging
+import os
+from urllib.parse import urlparse
+
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
 logger = logging.getLogger(__name__)
 
-# Fallback a SQLite local para desarrollo rápido sin PostgreSQL
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./vigilos.db")
+# Base de datos EXCLUSIVA de la línea VigilOS_Cursor (no compartir con VigilOS_Cloud)
+DEFAULT_SQLITE_URL = "sqlite:///./vigilos_cursor.db"
+DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_SQLITE_URL)
 
-# Configurar argumentos especiales si es SQLite
-connect_args = {}
+# Host de la BD de producción Antigravity — bloqueado en esta línea
+VIGILOS_CLOUD_DB_HOST = os.getenv(
+    "VIGILOS_CLOUD_DB_HOST", "db.rbxfajwntdfluksybdhe.supabase.co"
+)
+
+
+def _assert_isolated_database(url: str) -> None:
+    if VIGILOS_CLOUD_DB_HOST and VIGILOS_CLOUD_DB_HOST in url:
+        raise RuntimeError(
+            "VigilOS_Cursor no puede usar la misma base de datos que VigilOS_Cloud. "
+            "Usa sqlite:///./vigilos_cursor.db en local o crea un proyecto Supabase "
+            "distinto y configura DATABASE_URL en .env / service.cursor.yaml."
+        )
+
+
+_assert_isolated_database(DATABASE_URL)
+
+connect_args: dict = {}
 if DATABASE_URL.startswith("sqlite"):
     connect_args = {"check_same_thread": False}
-    logger.info("Usando Base de Datos local SQLite: %s", DATABASE_URL)
+    logger.info("BD Cursor (SQLite local): %s", DATABASE_URL)
 else:
-    logger.info("Conectando a base de datos externa: %s", DATABASE_URL.split("@")[-1] if "@" in DATABASE_URL else DATABASE_URL)
+    host = urlparse(DATABASE_URL).hostname or "externa"
+    logger.info("BD Cursor (PostgreSQL): host=%s", host)
 
 try:
     engine = create_engine(DATABASE_URL, connect_args=connect_args)
@@ -25,6 +45,7 @@ except Exception as exc:
     logger.exception("Error configurando el engine de la base de datos")
     raise exc
 
+
 def get_db():
     db = SessionLocal()
     try:
@@ -32,8 +53,10 @@ def get_db():
     finally:
         db.close()
 
+
 def migrate_db():
     from sqlalchemy import text
+
     with engine.connect() as conn:
         for col_name, col_type in [
             ("color_vehiculo", "VARCHAR(100)"),
@@ -46,21 +69,36 @@ def migrate_db():
             ("nacionalidad", "VARCHAR(50)"),
             ("pais_origen", "VARCHAR(100)"),
             ("estado", "VARCHAR(50)"),
-            ("fecha_salida", "TIMESTAMP")
+            ("fecha_salida", "TIMESTAMP"),
         ]:
             try:
-                conn.execute(text(f"ALTER TABLE visitas ADD COLUMN {col_name} {col_type}"))
+                conn.execute(
+                    text(f"ALTER TABLE visitas ADD COLUMN {col_name} {col_type}")
+                )
                 conn.commit()
-                logger.info(f"Columna {col_name} agregada exitosamente a la tabla visitas.")
+                logger.info("Columna %s agregada en visitas (Cursor DB).", col_name)
             except Exception:
-                # La columna ya existe o hay otro error
                 pass
+
 
 def init_db():
     try:
-        import models # Importar modelos para que Base los registre
+        import models  # noqa: F401 — registra tablas en Base
+
         Base.metadata.create_all(bind=engine)
-        logger.info("Tablas de base de datos creadas/verificadas exitosamente.")
+        logger.info("Tablas Cursor creadas/verificadas.")
         migrate_db()
-    except Exception as exc:
-        logger.exception("Error inicializando las tablas de base de datos")
+    except Exception:
+        logger.exception("Error inicializando tablas Cursor")
+
+
+def database_info() -> dict:
+    if DATABASE_URL.startswith("sqlite"):
+        return {"linea": "cursor", "motor": "sqlite", "nombre": "vigilos_cursor.db"}
+    parsed = urlparse(DATABASE_URL)
+    return {
+        "linea": "cursor",
+        "motor": "postgresql",
+        "host": parsed.hostname,
+        "base": (parsed.path or "").lstrip("/") or "postgres",
+    }

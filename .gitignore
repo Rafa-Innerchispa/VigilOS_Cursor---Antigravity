@@ -11,6 +11,7 @@ backend/__pycache__/
 backend/**/__pycache__/
 backend/*.db
 backend/vigilos.db
+backend/vigilos_cursor.db
 backend/temp_*.jpg
 backend/*.db-journal
 backend/.pytest_cache/
