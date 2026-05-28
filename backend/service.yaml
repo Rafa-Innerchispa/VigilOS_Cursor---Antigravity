@@ -1,0 +1,52 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: vigilos-backend
+  annotations:
+    run.googleapis.com/project: gen-lang-client-0762917046
+    run.googleapis.com/region: us-central1
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/maxScale: "2"
+    spec:
+      containers:
+        - image: us-central1-docker.pkg.dev/gen-lang-client-0762917046/cloud-run-source-deploy/vigilos-backend:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - name: GEMINI_API_KEY
+              value: "AIzaSyAt5BxjIicGjKSLt9OnCt9Ut0m8K4vfjPE"
+            - name: OPENAI_API_KEY
+              value: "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"
+            - name: BRIGHT_DATA_TOKEN
+              value: "d25fb110-4108-430a-b5a4-2043b34af4c4"
+            - name: BRIGHT_DATA_CUSTOMER_ID
+              value: "hl_88ae1e99"
+            - name: BRIGHT_DATA_ZONE
+              value: "web_unlocker1"
+            - name: BRIGHT_DATA_SERP_ZONE
+              value: "serp_api1"
+            - name: BRIGHT_DATA_RESIDENTIAL_ZONE
+              value: "residential"
+            - name: BRIGHT_DATA_SANDBOX
+              value: "true"
+            - name: SRI_API_URL
+              value: "https://srienlinea.sri.gob.ec/consultas/public/pymk/existenciaMask.jspa?mascara={cedula}&tipo=C"
+            - name: LOCAL_BRIDGE_URL
+              value: "https://ralphi.pcdoctor.ai"
+            - name: DATABASE_URL
+              value: "postgresql://postgres:PCD0ct0r2026%40@db.rbxfajwntdfluksybdhe.supabase.co:5432/postgres"
+            - name: SMTP_HOST
+              value: "_dc-mx.e90fd4f793ee.pcdoctor.ai"
+            - name: SMTP_PORT
+              value: "465"
+            - name: SMTP_USER
+              value: "recuperacion@pcdoctor.ai"
+            - name: SMTP_PASS
+              value: "PCD0ct0r2026@"
+            - name: SMTP_FROM
+              value: "recuperacion@pcdoctor.ai"
+
+
