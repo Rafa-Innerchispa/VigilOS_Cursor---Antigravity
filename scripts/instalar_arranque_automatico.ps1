@@ -1,7 +1,7 @@
 # Ejecutar una vez como usuario normal (crea tarea al iniciar sesion)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path $PSScriptRoot -Parent
-$Bat = Join-Path $PSScriptRoot "iniciar_vigilos_cursor.bat"
+$Bat = Join-Path (Split-Path $PSScriptRoot -Parent) "iniciar_vigilos_cursor.bat"
 $TaskName = "VigilOS_Cursor_AutoStart"
 
 if (-not (Test-Path $Bat)) {

@@ -37,6 +37,8 @@ spec:
             - name: VIGILOS_CLOUD_DB_HOST
               value: "db.rbxfajwntdfluksybdhe.supabase.co"
             - name: DATABASE_URL
-              value: "REEMPLAZAR_CON_SUPABASE_CURSOR_DISTINTO"
+              value: "postgresql://postgres:REEMPLAZAR_PASSWORD@db.cbkdvwqoszqercmrjygh.supabase.co:5432/postgres"
+            - name: REMOTE_DATABASE_URL
+              value: "postgresql://postgres:REEMPLAZAR_PASSWORD@db.cbkdvwqoszqercmrjygh.supabase.co:5432/postgres"
             - name: LOCAL_BRIDGE_URL
               value: "http://localhost:8081"

@@ -1,0 +1,16 @@
+VigilOS_Cursor - Antigravity (copia para comparar con Cloud/Antigravity)
+================================================================================
+NO usar los mismos puertos que VigilOS_Cursor (hackathon):
+
+  Antigravity (esta carpeta)     VigilOS_Cursor (proyecto principal)
+  --------------------------     -----------------------------------
+  Backend   8000                 8001
+  Frontend  5173                 5175
+  Bridge    8080                 8081
+
+Abrir ambos a la vez:
+  1. iniciar_vigilos_cursor.bat en VigilOS_Cursor  -> http://localhost:5175
+  2. iniciar_vigilos_cursor.bat en esta carpeta    -> http://localhost:5173
+
+Solo una instancia puede usar las camaras Hikvision (bridge). Cierre el bridge
+del otro proyecto antes de probar placas en 192.168.1.10.

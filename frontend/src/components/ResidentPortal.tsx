@@ -1,5 +1,13 @@
 import { useState, useEffect } from "react";
-import { crearVisita, API_BASE_URL } from "../api";
+import {
+  crearVisita,
+  API_BASE_URL,
+  apiFetch,
+  scraperCedula,
+  qrImageUrl,
+  validarCedulaEcuatoriana,
+  cancelarInvitacion,
+} from "../api";
 
 interface ResidentPortalProps {
   user: any;
@@ -10,13 +18,15 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
   const [nombreVisitante, setNombreVisitante] = useState("");
   const [cedula, setCedula] = useState("");
   const [correoVisitante, setCorreoVisitante] = useState("");
-  const [empresaProveedor, setEmpresaProveedor] = useState("Invitado");
-  const [torre, setTorre] = useState(user.torre || "A");
-  const [departamento, setDepartamento] = useState(user.departamento || "101");
+  const [empresaProveedor] = useState("Invitado");
+  const [torre] = useState(user.torre || "A");
+  const [departamento] = useState(user.departamento || "101");
   const [motivoVisita, setMotivoVisita] = useState("Social");
   const [placa, setPlaca] = useState("");
   const [colorVehiculo, setColorVehiculo] = useState("");
   const [cantidadPersonas, setCantidadPersonas] = useState(1);
+  const today = new Date().toISOString().split("T")[0];
+  const [fechaVisita, setFechaVisita] = useState(today);
   
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,14 +38,20 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
   const cargarMisInvitaciones = async () => {
     setLoadingHistory(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/visita/historial`);
+      const res = await apiFetch(`${API_BASE_URL}/api/v1/visita/historial`);
       if (res.ok) {
         const data = await res.json();
         // Filtrar por la torre y departamento del residente
-        const filtradas = data.filter((v: any) => 
-          v.torre?.toLowerCase() === torre.toLowerCase() &&
-          v.departamento?.toLowerCase() === departamento.toLowerCase()
-        );
+        const filtradas = data.filter((v: any) => {
+          const det = v.detalle || {};
+          if (det.residente_id && user?.id) {
+            return det.residente_id === user.id;
+          }
+          return (
+            v.torre?.toLowerCase() === torre.toLowerCase() &&
+            v.departamento?.toLowerCase() === departamento.toLowerCase()
+          );
+        });
         setMisInvitaciones(filtradas);
       }
     } catch (err) {
@@ -49,10 +65,37 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
     cargarMisInvitaciones();
   }, [torre, departamento]);
 
+  const consultarCedulaInvitado = async () => {
+    const ced = cedula.trim();
+    if (ced.length < 10) return;
+    if (!validarCedulaEcuatoriana(ced)) {
+      setError("Cédula ecuatoriana inválida (revise el dígito verificador)");
+      return;
+    }
+    setError(null);
+    try {
+      const data = await scraperCedula(ced);
+      if (data?.visitor_name) {
+        setNombreVisitante(data.visitor_name);
+      }
+    } catch {
+      /* nombre manual si falla SRI */
+    }
+  };
+
   const handleCrearInvitacion = async (e: React.FormEvent) => {
     e.preventDefault();
+    const ced = cedula.trim();
+    if (!ced || ced.length < 10) {
+      setError("La cédula del visitante es obligatoria (10 dígitos).");
+      return;
+    }
+    if (!validarCedulaEcuatoriana(ced)) {
+      setError("Cédula ecuatoriana inválida.");
+      return;
+    }
     if (!nombreVisitante || !correoVisitante) {
-      setError("Por favor complete los campos obligatorios (*)");
+      setError("Complete nombre y correo del visitante (*)");
       return;
     }
 
@@ -63,7 +106,7 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
 
     try {
       const payload = {
-        cedula: cedula || undefined,
+        cedula: ced,
         empresa_proveedor: empresaProveedor || "Invitado",
         nombre_visitante: nombreVisitante,
         torre,
@@ -74,7 +117,11 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
         cantidad_personas: cantidadPersonas,
         tipo_visitante: "Invitado",
         estado: "esperado",
-        correo_visitante: correoVisitante
+        correo_visitante: correoVisitante,
+        residente_id: user?.id,
+        fecha_visita: fechaVisita,
+        residente_nombre: user?.nombre_completo,
+        residente_email: user?.email,
       };
 
       const res = await crearVisita(payload);
@@ -88,6 +135,7 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
         setPlaca("");
         setColorVehiculo("");
         setCantidadPersonas(1);
+        setFechaVisita(today);
         cargarMisInvitaciones();
       } else {
         throw new Error("No se pudo obtener el ID de la visita creada.");
@@ -107,6 +155,9 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
         return "border-emerald-500/50 bg-emerald-500/10 text-emerald-400";
       case "salido":
         return "border-white/10 bg-white/5 text-slate-400";
+      case "expirado":
+      case "cancelado":
+        return "border-rose-500/30 bg-rose-500/10 text-rose-400";
       default:
         return "border-slate-500/50 bg-slate-500/10 text-slate-400";
     }
@@ -117,7 +168,19 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
       case "esperado": return "Esperado (QR Enviado)";
       case "dentro": return "Dentro del Edificio";
       case "salido": return "Salida Registrada";
+      case "expirado": return "Expirada";
+      case "cancelado": return "Cancelada";
       default: return estado;
+    }
+  };
+
+  const handleCancelarInvitacion = async (visitaId: string) => {
+    if (!confirm("¿Cancelar esta invitación?")) return;
+    try {
+      await cancelarInvitacion(visitaId);
+      cargarMisInvitaciones();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo cancelar");
     }
   };
 
@@ -174,7 +237,7 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
                 <span className="text-center font-semibold">{successMsg}</span>
                 <div className="bg-white p-3 rounded-xl border border-emerald-500/20 flex flex-col items-center">
                   <img
-                    src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${createdVisitaId}`}
+                    src={qrImageUrl(createdVisitaId)}
                     alt="Acceso QR"
                     className="w-36 h-36"
                   />
@@ -214,11 +277,13 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">Cédula / Pasaporte (Opcional)</label>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Cédula del visitante *</label>
                 <input
                   type="text"
+                  required
                   value={cedula}
-                  onChange={(e) => setCedula(e.target.value)}
+                  onChange={(e) => setCedula(e.target.value.replace(/\D/g, "").slice(0, 13))}
+                  onBlur={consultarCedulaInvitado}
                   placeholder="Ej. 0999999999"
                   className="w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2.5 text-sm outline-none focus:border-sky-500 text-white"
                 />
@@ -237,6 +302,20 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
                   <option value="Mudanza">Mudanza</option>
                   <option value="Otro">Otro</option>
                 </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Fecha de la Visita *</label>
+                <input
+                  type="date"
+                  required
+                  min={today}
+                  value={fechaVisita}
+                  onChange={(e) => setFechaVisita(e.target.value)}
+                  className="w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2.5 text-sm outline-none focus:border-sky-500 text-white"
+                />
               </div>
             </div>
 
@@ -343,15 +422,23 @@ export default function ResidentPortal({ user, onLogout }: ResidentPortalProps) 
                   </div>
 
                   {inv.estado === "esperado" && (
-                    <div className="flex items-center gap-2 border-t border-white/5 pt-2">
+                    <div className="flex items-center gap-3 border-t border-white/5 pt-2">
                       <button
+                        type="button"
                         onClick={() => {
                           setCreatedVisitaId(inv.id);
                           setSuccessMsg("Código QR recuperado:");
                         }}
                         className="text-[11px] text-sky-400 hover:text-sky-300 font-semibold"
                       >
-                        🔎 Ver Código QR
+                        Ver código QR
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelarInvitacion(inv.id)}
+                        className="text-[11px] text-rose-400 hover:text-rose-300 font-semibold"
+                      >
+                        Cancelar invitación
                       </button>
                     </div>
                   )}

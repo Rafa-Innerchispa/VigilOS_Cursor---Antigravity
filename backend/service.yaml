@@ -1,6 +1,0 @@
-# DEPRECADO para despliegues Cursor — usa service.cursor.yaml
-# Este archivo se conserva solo como referencia histórica de Antigravity.
-# VigilOS_Cursor debe desplegar con:
-#   gcloud run services replace service.cursor.yaml --region=us-central1
-#
-# Y debe usar una base de datos PostgreSQL DIFERENTE (otro proyecto Supabase).

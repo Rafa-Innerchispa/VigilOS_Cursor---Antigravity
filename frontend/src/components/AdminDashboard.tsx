@@ -1,5 +1,11 @@
 import { useEffect, useState } from "react";
-import { listarUsuarios, aprobarUsuario } from "../api";
+import {
+  listarUsuarios,
+  aprobarUsuario,
+  buscarHistorialGlobal,
+  getPersonaTimeline,
+} from "../api";
+import { formatFechaGuayaquil } from "../lib/vigilShared";
 
 interface AdminDashboardProps {
   user: any;
@@ -11,6 +17,12 @@ export default function AdminDashboard({ user, onLogout }: AdminDashboardProps) 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [busqueda, setBusqueda] = useState("");
+  const [filtroEstado, setFiltroEstado] = useState("");
+  const [resultados, setResultados] = useState<any[]>([]);
+  const [buscando, setBuscando] = useState(false);
+  const [timeline, setTimeline] = useState<any | null>(null);
+  const [busquedaSugerencia, setBusquedaSugerencia] = useState<string | null>(null);
 
   const cargarUsuarios = async () => {
     setLoading(true);
@@ -38,6 +50,76 @@ export default function AdminDashboard({ user, onLogout }: AdminDashboardProps) 
       cargarUsuarios(); // recargar
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error al actualizar usuario");
+    }
+  };
+
+  const ejecutarBusqueda = async () => {
+    const q = busqueda.trim();
+    if (q.length < 2) {
+      setError("Escriba al menos 2 caracteres (cédula, nombre, placa, torre…)");
+      return;
+    }
+    setBuscando(true);
+    setError(null);
+    setTimeline(null);
+    setBusquedaSugerencia(null);
+    try {
+      const data = await buscarHistorialGlobal(q, filtroEstado || undefined);
+      const rows = data.resultados || [];
+      setResultados(rows);
+      if (!filtroEstado) {
+        await cargarTimelineDesdeResultados(rows);
+      } else {
+        setTimeline(null);
+      }
+      if (!rows.length && data.sugerencia) {
+        setBusquedaSugerencia(data.sugerencia);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error en búsqueda");
+      setResultados([]);
+      setBusquedaSugerencia(null);
+    } finally {
+      setBuscando(false);
+    }
+  };
+
+  const verTimeline = async (cedula: string) => {
+    if (!cedula) return;
+    try {
+      const data = await getPersonaTimeline(cedula);
+      setTimeline(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error al cargar historial de persona");
+    }
+  };
+
+  const estadoBadgeClass = (estado: string) => {
+    switch (estado) {
+      case "dentro":
+        return "bg-emerald-500/15 text-emerald-300";
+      case "salido":
+        return "bg-slate-500/15 text-slate-300";
+      case "esperado":
+        return "bg-sky-500/15 text-sky-300";
+      case "expirado":
+      case "cancelado":
+        return "bg-amber-500/15 text-amber-300";
+      default:
+        return "bg-white/10 text-slate-400";
+    }
+  };
+
+  const cargarTimelineDesdeResultados = async (rows: any[]) => {
+    const cedulas = [
+      ...new Set(
+        rows.map((r) => (r.cedula || "").trim()).filter((c: string) => c.length >= 5),
+      ),
+    ] as string[];
+    if (cedulas.length === 1) {
+      await verTimeline(cedulas[0]);
+    } else {
+      setTimeline(null);
     }
   };
 
@@ -71,6 +153,141 @@ export default function AdminDashboard({ user, onLogout }: AdminDashboardProps) 
       </header>
 
       <main className="max-w-5xl mx-auto p-4 space-y-6">
+        <div className="bg-slate-900 border border-white/10 rounded-2xl p-6 space-y-4">
+          <h2 className="text-lg font-semibold text-white">Búsqueda global (visitas e invitaciones)</h2>
+          <p className="text-xs text-slate-500">
+            La tabla respeta el filtro de estado. El historial completo (entradas, salidas, invitaciones)
+            se carga al pulsar Historial o automáticamente si hay una sola cédula — deje el filtro en
+            «Todos los estados».
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={busqueda}
+              onChange={(e) => setBusqueda(e.target.value)}
+              placeholder="Cédula, nombre, placa, torre, correo…"
+              className="flex-1 min-w-[200px] rounded-xl border border-white/10 bg-slate-950 px-3 py-2 text-sm text-white"
+              onKeyDown={(e) => e.key === "Enter" && void ejecutarBusqueda()}
+            />
+            <select
+              value={filtroEstado}
+              onChange={(e) => setFiltroEstado(e.target.value)}
+              className="rounded-xl border border-white/10 bg-slate-950 px-3 py-2 text-sm text-white"
+            >
+              <option value="">Todos los estados</option>
+              <option value="esperado">Esperado</option>
+              <option value="dentro">Dentro</option>
+              <option value="salido">Salido</option>
+              <option value="expirado">Expirado</option>
+              <option value="cancelado">Cancelado</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => void ejecutarBusqueda()}
+              disabled={buscando}
+              className="rounded-xl bg-sky-600 px-4 py-2 text-sm font-semibold hover:bg-sky-500 disabled:opacity-50"
+            >
+              {buscando ? "Buscando…" : "Buscar"}
+            </button>
+          </div>
+          {busquedaSugerencia && resultados.length === 0 && !buscando && (
+            <p className="text-sm text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+              {busquedaSugerencia}
+            </p>
+          )}
+          {resultados.length > 0 && (
+            <div className="overflow-x-auto max-h-64 overflow-y-auto">
+              <table className="w-full text-xs text-left text-slate-300">
+                <thead className="bg-white/5 text-slate-400 uppercase">
+                  <tr>
+                    <th className="px-2 py-2">Nombre</th>
+                    <th className="px-2 py-2">Cédula</th>
+                    <th className="px-2 py-2">Estado</th>
+                    <th className="px-2 py-2">Destino</th>
+                    <th className="px-2 py-2"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {resultados.map((r) => (
+                    <tr key={r.id} className="hover:bg-white/5">
+                      <td className="px-2 py-2 text-white">{r.visitor_name}</td>
+                      <td className="px-2 py-2 font-mono">{r.cedula}</td>
+                      <td className="px-2 py-2">
+                        <span
+                          className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${estadoBadgeClass(r.estado)}`}
+                        >
+                          {r.estado}
+                        </span>
+                      </td>
+                      <td className="px-2 py-2">
+                        {r.torre} / {r.departamento}
+                      </td>
+                      <td className="px-2 py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void verTimeline(r.cedula)}
+                          className="text-sky-400 hover:underline"
+                        >
+                          Historial
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {filtroEstado && resultados.length > 0 && (
+            <p className="text-xs text-amber-300/90">
+              Filtro «{filtroEstado}» activo: la tabla no muestra otros estados. Pulse Historial para ver
+              todo el recorrido de la persona.
+            </p>
+          )}
+          {timeline && (
+            <div className="rounded-xl border border-white/10 bg-slate-950 p-4 text-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-sky-400">
+                  Historial completo: {timeline.persona?.nombre_completo || "—"} (
+                  {timeline.persona?.cedula})
+                </p>
+                {timeline.resumen && (
+                  <p className="text-[10px] text-slate-500">
+                    {timeline.resumen.total} visitas · {timeline.resumen.dentro} dentro ·{" "}
+                    {timeline.resumen.salido} salido
+                  </p>
+                )}
+              </div>
+              {(timeline.visitas || []).length === 0 ? (
+                <p className="text-slate-500">Sin visitas registradas para esta cédula.</p>
+              ) : (
+                <ul className="space-y-2 max-h-56 overflow-y-auto">
+                  {(timeline.visitas || []).map((v: any) => (
+                    <li
+                      key={`${v.id}-${v.rol_en_visita || "t"}`}
+                      className="flex flex-wrap gap-2 items-center border-b border-white/5 pb-2 text-slate-300"
+                    >
+                      <span
+                        className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${estadoBadgeClass(v.estado)}`}
+                      >
+                        {v.estado}
+                      </span>
+                      <span className="text-slate-500 shrink-0">
+                        {formatFechaGuayaquil(v.timestamp)}
+                        {v.fecha_salida ? ` → salida ${formatFechaGuayaquil(v.fecha_salida)}` : ""}
+                      </span>
+                      <span>
+                        {v.torre}/{v.departamento} — {v.motivo_visita || v.tipo_visitante}
+                        {v.placa ? ` · ${v.placa}` : ""}
+                        {v.rol_en_visita === "acompanante" ? " (acompañante)" : ""}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="bg-slate-900 border border-white/10 rounded-2xl p-6">
           <div className="flex items-center justify-between mb-6">
             <h2 className="text-lg font-semibold text-white">Aprobación y Asignación de Garitas</h2>

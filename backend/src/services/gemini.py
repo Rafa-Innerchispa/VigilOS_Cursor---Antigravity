@@ -17,7 +17,7 @@ HIK_CAM_IP = os.getenv("HIK_CAM_IP", "192.168.1.10")
 HIK_DOOR_IP = os.getenv("HIK_DOOR_IP", "192.168.1.11")
 HIK_USER = os.getenv("HIK_USER", "admin")
 HIK_PASS = os.getenv("HIK_PASS", "")
-LOCAL_BRIDGE_URL = os.getenv("LOCAL_BRIDGE_URL", "http://localhost:8080")
+LOCAL_BRIDGE_URL = os.getenv("LOCAL_BRIDGE_URL", "http://localhost:8081")
 
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
@@ -45,6 +45,12 @@ def _strip_data_uri(b64: str) -> str:
     return cleaned
 
 
+def _fuente_aiml() -> bool:
+    from services.aiml_client import intelligence_via_aiml
+
+    return intelligence_via_aiml()
+
+
 def _parse_json_from_text(text: str) -> dict[str, Any]:
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -63,6 +69,16 @@ def _parse_json_from_text(text: str) -> dict[str, Any]:
 
 
 async def _generate_async(parts: list[Any]) -> str:
+    from services.aiml_client import intelligence_via_aiml
+
+    if intelligence_via_aiml():
+        try:
+            from services.aiml_vision import generar_como_gemini_legacy
+
+            return await generar_como_gemini_legacy(parts)
+        except Exception as exc:
+            logger.warning("AIML API vision falló, intentando Google directo: %s", exc)
+
     try:
         if not GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY no configurado")
@@ -161,7 +177,8 @@ Si no puedes leer algún campo usa null.
     }
     raw = await _generate_async([prompt, image_data])
     parsed = _parse_json_from_text(raw)
-    return {"raw": raw, "parsed": parsed, "fuente": "gemini_ocr"}
+    fuente = "aiml_gemini_ocr" if _fuente_aiml() else "gemini_ocr"
+    return {"raw": raw, "parsed": parsed, "fuente": fuente}
 
 
 async def match_facial(
@@ -199,7 +216,8 @@ Responde SOLO en JSON válido:
     ]
     raw = await _generate_async([prompt] + images)
     parsed = _parse_json_from_text(raw)
-    return {"raw": raw, "parsed": parsed, "fuente": "gemini_match"}
+    fuente = "aiml_gemini_match" if _fuente_aiml() else "gemini_match"
+    return {"raw": raw, "parsed": parsed, "fuente": fuente}
 
 
 PROMPT_ANALISIS_SNAPSHOT = """
@@ -263,12 +281,14 @@ async def analizar_snapshot_riesgo(
             "parsed": parsed,
         }
 
+    fuente = "aiml_gemini_snapshot" if _fuente_aiml() else "gemini_snapshot"
     return {
-        "fuente": "gemini_snapshot",
+        "fuente": fuente,
         "origen": origen,
         "mime_type": mime_type,
         "raw": raw,
         "parsed": parsed,
+        "gateway": "aimlapi" if _fuente_aiml() else "google",
     }
 
 
@@ -299,9 +319,11 @@ Responde SOLO en JSON válido:
     }
     raw = await _generate_async([prompt, image_data])
     parsed = _parse_json_from_text(raw)
+    fuente = "aiml_gemini_visual" if _fuente_aiml() else "gemini_visual"
     return {
         "raw": raw,
         "parsed": parsed,
-        "fuente": "gemini_visual",
+        "fuente": fuente,
+        "gateway": "aimlapi" if _fuente_aiml() else "google",
         "hardware": {"cam_lpr": HIK_CAM_IP, "door": HIK_DOOR_IP},
     }

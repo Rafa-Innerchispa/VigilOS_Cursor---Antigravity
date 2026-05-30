@@ -5,6 +5,13 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from services.aiml_client import (
+    MODEL_GPT,
+    aiml_credits_saver,
+    get_aiml_client,
+    intelligence_via_aiml,
+)
+
 logger = logging.getLogger(__name__)
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -13,11 +20,20 @@ _client: AsyncOpenAI | None = None
 
 def _get_client() -> AsyncOpenAI | None:
     global _client
+    if intelligence_via_aiml():
+        try:
+            return get_aiml_client()
+        except RuntimeError:
+            return None
     if not OPENAI_API_KEY:
         return None
     if _client is None:
         _client = AsyncOpenAI(api_key=OPENAI_API_KEY)
     return _client
+
+
+def _model_reporte() -> str:
+    return MODEL_GPT if intelligence_via_aiml() else "gpt-4o"
 
 
 def _resumir_payload(data: Any, max_len: int = 1200) -> str:
@@ -58,14 +74,15 @@ Instrucciones:
 
     try:
         response = await client.chat.completions.create(
-            model="gpt-4o",
+            model=_model_reporte(),
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=220,
+            max_tokens=120 if aiml_credits_saver() else 220,
             temperature=0.4,
         )
         content = response.choices[0].message.content
         if content and content.strip():
-            return content.strip(), "openai"
+            fuente = "aiml_api" if intelligence_via_aiml() else "openai"
+            return content.strip(), fuente
     except Exception as exc:
         logger.exception("OpenAI generar_reporte_guardia: %s", exc)
 

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
-from database import get_db
+from database import after_mutation_sync, get_db
 import models
 from services import bright_data
 from services.registro_civil import validar_cedula_ecuatoriana
@@ -83,6 +83,8 @@ class RegisterPayload(BaseModel):
     email: str = Field(..., max_length=255)
     password: str = Field(..., min_length=6, max_length=100)
     nombre_completo: str = Field(..., min_length=2, max_length=255)
+    torre: str | None = None
+    departamento: str | None = None
 
 class LoginPayload(BaseModel):
     email: str
@@ -99,6 +101,8 @@ class ApprovePayload(BaseModel):
     user_id: str
     aprobado: bool
     rol: str
+    torre: str | None = None
+    departamento: str | None = None
 
 class UserResponse(BaseModel):
     id: str
@@ -106,6 +110,20 @@ class UserResponse(BaseModel):
     nombre_completo: str
     rol: str
     aprobado: bool
+    torre: str | None = None
+    departamento: str | None = None
+
+
+def _user_dict(user: models.Usuario) -> dict:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "nombre_completo": user.nombre_completo,
+        "rol": user.rol,
+        "aprobado": user.aprobado,
+        "torre": getattr(user, "torre", None),
+        "departamento": getattr(user, "departamento", None),
+    }
 
 # Endpoints de Autenticación
 @router.post("/identity/register")
@@ -132,33 +150,31 @@ async def registrar_usuario(body: RegisterPayload, db: Session = Depends(get_db)
             password_hash=pass_hash,
             nombre_completo=body.nombre_completo,
             rol="admin",
-            aprobado=True
+            aprobado=True,
+            torre=body.torre,
+            departamento=body.departamento,
         )
     else:
-        # Los siguientes inician pendientes
         nuevo_user = models.Usuario(
             id=user_id,
             email=email_clean,
             password_hash=pass_hash,
             nombre_completo=body.nombre_completo,
             rol="pendiente",
-            aprobado=False
+            aprobado=False,
+            torre=body.torre,
+            departamento=body.departamento,
         )
         
     try:
         db.add(nuevo_user)
         db.commit()
+        after_mutation_sync()
         db.refresh(nuevo_user)
         return {
             "status": "ok",
             "message": "Usuario registrado exitosamente",
-            "user": {
-                "id": nuevo_user.id,
-                "email": nuevo_user.email,
-                "nombre_completo": nuevo_user.nombre_completo,
-                "rol": nuevo_user.rol,
-                "aprobado": nuevo_user.aprobado
-            }
+            "user": _user_dict(nuevo_user),
         }
     except Exception as exc:
         db.rollback()
@@ -183,13 +199,7 @@ async def iniciar_sesion(body: LoginPayload, db: Session = Depends(get_db)):
         
     return {
         "status": "ok",
-        "user": {
-            "id": user.id,
-            "email": user.email,
-            "nombre_completo": user.nombre_completo,
-            "rol": user.rol,
-            "aprobado": user.aprobado
-        }
+"user": _user_dict(user),
     }
 
 @router.post("/identity/recover")
@@ -211,7 +221,7 @@ async def recuperar_contrasena(body: RecoverPayload, request: Request, db: Sessi
         parts = origin.split('/')
         base_url = '/'.join(parts[:3])
     else:
-        base_url = os.getenv("FRONTEND_URL") or "http://localhost:5173"
+        base_url = os.getenv("FRONTEND_URL") or "http://localhost:5175"
         
     try:
         enviar_correo_recuperacion(email_clean, token, base_url)
@@ -235,6 +245,7 @@ async def restablecer_contrasena(body: ResetPayload, db: Session = Depends(get_d
     try:
         user.password_hash = obtener_hash_password(body.password)
         db.commit()
+        after_mutation_sync()
         # Consumir el token
         RECOVERY_TOKENS.pop(body.token, None)
         return {"status": "ok", "message": "Contraseña restablecida exitosamente."}
@@ -257,7 +268,12 @@ async def aprobar_usuario(body: ApprovePayload, db: Session = Depends(get_db)):
     try:
         user.aprobado = body.aprobado
         user.rol = body.rol
+        if body.torre is not None:
+            user.torre = body.torre
+        if body.departamento is not None:
+            user.departamento = body.departamento
         db.commit()
+        after_mutation_sync()
         return {"status": "ok", "message": f"Usuario {user.nombre_completo} actualizado (Rol: {user.rol}, Aprobado: {user.aprobado})"}
     except Exception as exc:
         db.rollback()

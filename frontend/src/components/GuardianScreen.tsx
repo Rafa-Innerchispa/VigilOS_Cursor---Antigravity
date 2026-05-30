@@ -1,20 +1,44 @@
 import { FormEvent, useRef, useState, useEffect } from "react";
 import Webcam from "react-webcam";
 import {
+  API_BASE_URL,
+  analizarVisionCompleto,
+  apiFetch,
   crearVisita,
   decisionBadgeClass,
   getHistorialVisitante,
   guardarVisitaLocal,
   NuevaVisitaResponse,
   scraperCedula,
-  uploadSnapshot,
-  UploadSnapshotResponse,
+  AnalisisVisionResponse,
   registrarSalida,
+  buscarVisitaActivaPorCedula,
+  buscarInvitacionPorCedula,
   validarCedulaEcuatoriana,
   getVisitaPorId,
   scraperPlaca,
+  analisisHackathonCompleto,
+  pollTriggerWare,
+  probarTriggerWare,
+  guardarReporteJira,
 } from "../api";
-import { Html5QrcodeScanner } from "html5-qrcode";
+import {
+  filtrarPaises,
+  formatFechaGuayaquil,
+  loadLang,
+  saveLang,
+  type AppLang,
+} from "../lib/vigilShared";
+import { useWebcams } from "../lib/useWebcams";
+import { BRIDGE_URL } from "../lib/hikvisionBridge";
+import HikvisionPanel from "./HikvisionPanel";
+import IntelligenceBadge from "./IntelligenceBadge";
+import IntelligenceModeToggle, {
+  GatewayUsedBadge,
+  VisionVerificationPanel,
+} from "./IntelligenceModeToggle";
+import VoiceMotivoInput from "./VoiceMotivoInput";
+import { Html5Qrcode, Html5QrcodeScanner } from "html5-qrcode";
 
 interface GuardianScreenProps {
   user: any;
@@ -86,6 +110,32 @@ const translations = {
     checkoutSuccess: "Salida registrada con éxito.",
     networkSuccess: "Sincronizado correctamente.",
     invalidCompanionChecksum: "Cédula de acompañante inválida",
+    scanQr: "Escanear Pase QR de Invitado",
+    docCedula: "Cédula",
+    docPassport: "Pasaporte",
+    docLicense: "Licencia",
+    needBothPhotos: "Capture rostro y documento antes de analizar",
+    queryingRegistry: "Consultando Registro Civil / SRI...",
+    bridgeOffline: "Bridge Hikvision no disponible (puerto 8081). Usa webcam.",
+    loadingVisitors: "Cargando visitantes...",
+    colVisitor: "Visitante",
+    colDocument: "Documento",
+    colCompany: "Empresa",
+    colDestination: "Destino",
+    colEntry: "Ingreso (GMT-5)",
+    colStatus: "Estado",
+    colAction: "Acción",
+    companionTag: "Acompañante",
+    visitorTypes: ["Visitante", "Proveedor", "Airbnb", "Empleado de Servicio", "Residente"],
+    matchOk: "Coincidencia facial",
+    matchFail: "Revisar identidad",
+    insideBannerTitle: "Visitante ya está DENTRO",
+    insideBannerBody: "Registró ingreso y aún no tiene salida. ¿Desea registrar la salida ahora?",
+    confirmExitBtn: "Sí, registrar salida",
+    continueEntryBtn: "No, es otro trámite",
+    cameraError: "No se pudo usar la cámara",
+    cameraRetry: "Permitir cámara de nuevo",
+    singleCameraHint: "Una sola cámara: capture rostro y luego el documento con los botones.",
   },
   en: {
     title: "Lobby Control",
@@ -139,6 +189,32 @@ const translations = {
     checkoutSuccess: "Checkout registered successfully.",
     networkSuccess: "Synchronized successfully.",
     invalidCompanionChecksum: "Invalid companion ID number",
+    scanQr: "Scan Guest QR Pass",
+    docCedula: "National ID",
+    docPassport: "Passport",
+    docLicense: "License",
+    needBothPhotos: "Capture face and ID before analyzing",
+    queryingRegistry: "Querying Civil Registry / SRI...",
+    bridgeOffline: "Hikvision bridge unavailable (port 8081). Use webcam.",
+    loadingVisitors: "Loading visitors...",
+    colVisitor: "Visitor",
+    colDocument: "Document",
+    colCompany: "Company",
+    colDestination: "Destination",
+    colEntry: "Entry (GMT-5)",
+    colStatus: "Status",
+    colAction: "Action",
+    companionTag: "Companion",
+    visitorTypes: ["Visitor", "Provider", "Airbnb", "Service Staff", "Resident"],
+    matchOk: "Facial match",
+    matchFail: "Review identity",
+    insideBannerTitle: "Visitor is already INSIDE",
+    insideBannerBody: "Entry was recorded without checkout. Register exit now?",
+    confirmExitBtn: "Yes, register exit",
+    continueEntryBtn: "No, different procedure",
+    cameraError: "Could not access camera",
+    cameraRetry: "Allow camera again",
+    singleCameraHint: "Single camera: capture face then ID with the buttons below.",
   }
 };
 
@@ -154,8 +230,12 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
   const webcamRostroRef = useRef<Webcam>(null);
   const webcamCedulaRef = useRef<Webcam>(null);
 
-  const [lang, setLang] = useState<"es" | "en">("es");
+  const [lang, setLangState] = useState<AppLang>(loadLang);
   const t = translations[lang];
+  const setLang = (l: AppLang) => {
+    saveLang(l);
+    setLangState(l);
+  };
 
   const [activeScreen, setActiveScreen] = useState<"registro" | "activos">("registro");
   
@@ -176,13 +256,35 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
   const [analizando, setAnalizando] = useState(false);
   const [buscandoCedula, setBuscandoCedula] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invitacionAviso, setInvitacionAviso] = useState<string | null>(null);
   const [resultado, setResultado] = useState<NuevaVisitaResponse | null>(null);
-  const [analisisSnapshot, setAnalisisSnapshot] = useState<UploadSnapshotResponse | null>(null);
+  const [hackathonResult, setHackathonResult] = useState<any | null>(null);
+  const [hackathonLoading, setHackathonLoading] = useState(false);
+  const [twNivel, setTwNivel] = useState("ALTO");
+  const [twConector, setTwConector] = useState("bizfile_search");
+  const [twLoading, setTwLoading] = useState(false);
+  const [twSyncLoading, setTwSyncLoading] = useState(false);
+  const [twResult, setTwResult] = useState<any | null>(null);
+  const [visionResult, setVisionResult] = useState<AnalisisVisionResponse | null>(null);
+  const [showPaisList, setShowPaisList] = useState(false);
 
-  // Webcams
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [deviceIdRostro, setDeviceIdRostro] = useState<string>("");
-  const [deviceIdCedula, setDeviceIdCedula] = useState<string>("");
+  const {
+    devices,
+    deviceIdRostro,
+    setDeviceIdRostro,
+    deviceIdCedula,
+    setDeviceIdCedula,
+    cameraReady,
+    cameraError,
+    refreshDevices,
+    videoConstraintsRostro,
+    videoConstraintsCedula,
+    samePhysicalCamera,
+    showDualPanels,
+  } = useWebcams();
+
+  const [visitaActivaDentro, setVisitaActivaDentro] = useState<any | null>(null);
+  const [checkoutOk, setCheckoutOk] = useState<string | null>(null);
 
   // History & Active visitors
   const [historialPrevio, setHistorialPrevio] = useState<any[]>([]);
@@ -195,8 +297,6 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
   const [acompanantesList, setAcompanantesList] = useState<any[]>([]);
 
   // Hikvision live preview state
-  const [hikSnaps, setHikSnaps] = useState<any>(null);
-  const [cargandoHik, setCargandoHik] = useState(false);
 
   const [tipoVisitante, setTipoVisitante] = useState<string>("Visitante");
 
@@ -207,6 +307,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
   const [visitaRegistradaOriginal, setVisitaRegistradaOriginal] = useState<any | null>(null);
   const [novedadesText, setNovedadesText] = useState("");
   const [buscandoPlaca, setBuscandoPlaca] = useState(false);
+  const [placaAviso, setPlacaAviso] = useState<string | null>(null);
 
   // Auto discrepancy checker
   useEffect(() => {
@@ -235,8 +336,15 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
       const timer = setTimeout(() => {
         const scanner = new Html5QrcodeScanner(
           "qr-reader",
-          { fps: 10, qrbox: { width: 250, height: 250 } },
-          false
+          {
+            fps: 12,
+            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
+              const side = Math.min(viewfinderWidth, viewfinderHeight, 320) * 0.85;
+              return { width: side, height: side };
+            },
+            formatsToSupport: [0],
+          },
+          false,
         );
         scannerRef.current = scanner;
         scanner.render(
@@ -248,7 +356,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
             }
             scannerRef.current = null;
             setShowScanner(false);
-            await handleQrScanned(decodedText);
+            await handleQrScanned(parseQrVisitaId(decodedText));
           },
           () => {}
         );
@@ -265,6 +373,41 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
       }
     }
   }, [showScanner]);
+
+  const parseQrVisitaId = (decodedText: string): string => {
+    const raw = decodedText.trim();
+    if (raw.toUpperCase().startsWith("VIGILOS:")) {
+      return raw.slice(7).trim();
+    }
+    return raw;
+  };
+
+  const handleQrImageUpload = async (file: File) => {
+    setError(null);
+    setBuscandoVisita(true);
+    if (scannerRef.current) {
+      try {
+        scannerRef.current.clear();
+      } catch {
+        /* ignore */
+      }
+      scannerRef.current = null;
+    }
+    try {
+      const reader = new Html5Qrcode("qr-reader");
+      const decoded = await reader.scanFile(file, false);
+      await reader.clear();
+      setShowScanner(false);
+      await handleQrScanned(parseQrVisitaId(decoded));
+    } catch (err) {
+      setError(
+        "No se pudo leer el QR de la imagen. Acérquelo más, mejore la luz o use el escaneo en vivo. " +
+          (err instanceof Error ? err.message : ""),
+      );
+    } finally {
+      setBuscandoVisita(false);
+    }
+  };
 
   const handleQrScanned = async (visitaId: string) => {
     setBuscandoVisita(true);
@@ -303,9 +446,16 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     if (!plc || plc.length < 3) return;
     setBuscandoPlaca(true);
     setError(null);
+    setPlacaAviso(null);
     try {
       const data = await scraperPlaca(plc);
       if (data) {
+        if (data.es_demo || data.mock) {
+          setPlacaAviso(
+            data.aviso ||
+              "Consulta en modo demostración: no son datos oficiales ANT/SRI en vivo.",
+          );
+        }
         if (data.propietario) {
           setForm((prev) => ({
             ...prev,
@@ -319,6 +469,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
       }
     } catch (err) {
       console.error(err);
+      setPlacaAviso(null);
     } finally {
       setBuscandoPlaca(false);
     }
@@ -406,49 +557,13 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
       }
     }
 
-    // Devices enum
-    navigator.mediaDevices.enumerateDevices().then((deviceList) => {
-      const videoDevs = deviceList.filter((d) => d.kind === "videoinput");
-      setDevices(videoDevs);
-      if (videoDevs.length > 0) {
-        setDeviceIdRostro(videoDevs[0].deviceId);
-        if (videoDevs.length > 1) {
-          setDeviceIdCedula(videoDevs[1].deviceId);
-        } else {
-          setDeviceIdCedula(videoDevs[0].deviceId);
-        }
-      }
-    });
-
     cargarActiveVisitors();
-    fetchHikvisionSnaps();
-
-    // Auto-refresh Hikvision snaps every 10s
-    const timer = setInterval(() => {
-      fetchHikvisionSnaps();
-    }, 10000);
 
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      clearInterval(timer);
     };
   }, []);
-
-  const fetchHikvisionSnaps = async () => {
-    setCargandoHik(true);
-    try {
-      const resp = await fetch("http://localhost:8080/snapshots");
-      if (resp.ok) {
-        const data = await resp.json();
-        setHikSnaps(data);
-      }
-    } catch {
-      // Ignore local bridge connection issues silently
-    } finally {
-      setCargandoHik(false);
-    }
-  };
 
   const syncPendingVisits = async () => {
     const saved = localStorage.getItem("vigilos_pending_sync");
@@ -476,7 +591,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     if (!navigator.onLine) return;
     setCargandoActivos(true);
     try {
-      const resp = await fetch(`${import.meta.env.VITE_API_BASE_URL ?? "https://vigilos-backend-818041355855.us-central1.run.app"}/api/v1/visita/historial`);
+      const resp = await apiFetch(`${API_BASE_URL}/api/v1/visita/historial`);
       if (resp.ok) {
         const data = await resp.json();
         // filter inside visitors
@@ -490,15 +605,67 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     }
   };
 
-  const handleMarcarSalida = async (visitaId: string) => {
+  const revisarVisitaDentro = async (cedulaVal: string) => {
+    const ced = cedulaVal.trim();
+    if (!ced || ced.length < 5) {
+      setVisitaActivaDentro(null);
+      return;
+    }
+    const enLista = activeVisitors.find(
+      (v) => v.cedula === ced && v.estado === "dentro",
+    );
+    if (enLista) {
+      setVisitaActivaDentro(enLista);
+      return;
+    }
+    if (!navigator.onLine) return;
+    const activa = await buscarVisitaActivaPorCedula(ced);
+    setVisitaActivaDentro(activa);
+  };
+
+  const handleConfirmarSalida = async () => {
+    if (!visitaActivaDentro) return;
+    setLoading(true);
     setError(null);
+    setCheckoutOk(null);
+    try {
+      await registrarSalida(
+        visitaActivaDentro.visita_padre_id || visitaActivaDentro.id,
+      );
+      setCheckoutOk(t.checkoutSuccess);
+      setVisitaActivaDentro(null);
+      resetFormFields();
+      cargarActiveVisitors();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error al registrar salida");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleMarcarSalida = async (visitaId: string, _visitaPadreId?: string) => {
+    setError(null);
+    setCheckoutOk(null);
     try {
       await registrarSalida(visitaId);
+      setCheckoutOk(t.checkoutSuccess);
       cargarActiveVisitors();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error al registrar salida");
     }
   };
+
+  useEffect(() => {
+    const ced = form.cedula.trim();
+    if (ced.length < 5) {
+      setVisitaActivaDentro(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void revisarVisitaDentro(ced);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [form.cedula, activeVisitors]);
 
   const fetchHistorial = async (cedulaVal: string) => {
     if (!cedulaVal || cedulaVal.length < 5) return;
@@ -519,20 +686,26 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
   };
 
   const capturarCedula = () => {
-    const shot = webcamCedulaRef.current?.getScreenshot();
+    const ref = showDualPanels ? webcamCedulaRef : webcamRostroRef;
+    const shot = ref.current?.getScreenshot();
     if (shot) setFotoCedula(shot);
   };
 
   const analizarCaptura = async () => {
-    if (!fotoRostro) {
-      setError(lang === "es" ? "Primero toma una foto del visitante" : "First take a visitor photo");
+    if (!fotoRostro || !fotoCedula) {
+      setError(t.needBothPhotos);
       return;
     }
     setAnalizando(true);
     setError(null);
     try {
-      const data = await uploadSnapshot(fotoRostro, "door_terminal");
-      setAnalisisSnapshot(data);
+      const data = await analizarVisionCompleto({
+        foto_rostro: fotoRostro,
+        foto_cedula: fotoCedula,
+        cedula: form.cedula || undefined,
+        empresa_proveedor: form.empresa_proveedor,
+      });
+      setVisionResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error");
     } finally {
@@ -566,11 +739,43 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     setAcompanantesList(updated);
   };
 
+  const lookupCompanionCedula = async (idx: number, cedula: string) => {
+    const ced = cedula.trim();
+    if (ced.length < 10) return;
+    if (!validarCedulaEcuatoriana(ced)) {
+      setError(t.invalidCompanionChecksum);
+      return;
+    }
+    try {
+      const data = await scraperCedula(ced);
+      const updated = [...acompanantesList];
+      updated[idx] = {
+        ...updated[idx],
+        cedula: ced,
+        nombre: data.visitor_name || updated[idx].nombre || "",
+      };
+      setAcompanantesList(updated);
+    } catch {
+      /* historial opcional */
+    }
+  };
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setLoading(true);
     setError(null);
     setResultado(null);
+    setCheckoutOk(null);
+
+    if (visitaActivaDentro) {
+      setError(
+        lang === "es"
+          ? "Este visitante ya está dentro. Use «Sí, registrar salida» en el panel amarillo."
+          : "This visitor is already inside. Use «Yes, register exit» in the yellow panel.",
+      );
+      setLoading(false);
+      return;
+    }
 
     // 1. Verify Ecuadorian Checksum
     const isEcuatoriano = tipoDocumento === "Cedula" || (tipoDocumento === "Licencia" && nacionalidad === "Nacional");
@@ -599,7 +804,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 2000);
-      const snapResp = await fetch("http://localhost:8080/snapshots", { signal: controller.signal });
+      const snapResp = await fetch(`${BRIDGE_URL}/snapshots`, { signal: controller.signal });
       clearTimeout(timeoutId);
       if (snapResp.ok) {
         snapsPayload = await snapResp.json();
@@ -688,7 +893,13 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
       cargarActiveVisitors();
     } catch (err: any) {
       if (err.message && err.message.includes("ya se encuentra dentro")) {
-        setError(t.passbackError);
+        const activa = await buscarVisitaActivaPorCedula(form.cedula);
+        if (activa) {
+          setVisitaActivaDentro(activa);
+          setError(null);
+        } else {
+          setError(t.passbackError);
+        }
       } else {
         setError(err instanceof Error ? err.message : "Error");
       }
@@ -701,11 +912,113 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     setForm(initialForm);
     setFotoRostro(null);
     setFotoCedula(null);
-    setAnalisisSnapshot(null);
+    setVisionResult(null);
     setHistorialPrevio([]);
     setAcompanantesList([]);
     setTipoVisitante("Visitante");
     setTieneVehiculo(false);
+    setVisitaActivaDentro(null);
+  };
+
+  const cargarInvitacionPorCedula = async (cedulaVal: string) => {
+    const ced = cedulaVal.trim();
+    if (ced.length < 10) return;
+    try {
+      const r = await buscarInvitacionPorCedula(ced);
+      if (r.encontrada && r.visita) {
+        const v = r.visita;
+        setForm((prev) => ({
+          ...prev,
+          cedula: v.cedula || ced,
+          nombre_visitante: v.visitor_name || prev.nombre_visitante,
+          torre: v.torre || "",
+          departamento: v.departamento || "",
+          placa: v.placa || prev.placa,
+          color_vehiculo: v.color_vehiculo || prev.color_vehiculo,
+          marca_vehiculo: v.marca_vehiculo || prev.marca_vehiculo,
+          motivo_visita: v.motivo_visita || prev.motivo_visita,
+        }));
+        if (v.placa) setTieneVehiculo(true);
+        setVisitaRegistradaOriginal(v);
+        const invitador =
+          v.residente_nombre || v.residente_email || "residente del complejo";
+        const validez = v.valido_hasta
+          ? ` Válida hasta ${new Date(v.valido_hasta).toLocaleString("es-EC")}.`
+          : "";
+        setInvitacionAviso(
+          `Invitación vigente de ${invitador} — Torre ${v.torre || "?"} Depto ${v.departamento || "?"}.${validez}`,
+        );
+      } else {
+        setInvitacionAviso(null);
+      }
+    } catch {
+      setInvitacionAviso(null);
+    }
+  };
+
+  const ejecutarPruebaTriggerWare = async () => {
+    const empresa = form.empresa_proveedor.trim();
+    if (!empresa) {
+      setError("Indique empresa proveedora para probar TriggerWare");
+      return;
+    }
+    setTwLoading(true);
+    setError(null);
+    try {
+      const data = await probarTriggerWare({
+        empresa,
+        visitante: form.nombre_visitante || "Visitante prueba",
+        nivel: twNivel,
+        conector_sugerido: twConector,
+        cedula: form.cedula || undefined,
+        placa: form.placa || undefined,
+      });
+      setTwResult(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error TriggerWare");
+      setTwResult(null);
+    } finally {
+      setTwLoading(false);
+    }
+  };
+
+  const ejecutarSyncTriggerWare = async () => {
+    setTwSyncLoading(true);
+    setError(null);
+    try {
+      const data = await pollTriggerWare();
+      setTwResult(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error sincronizando TriggerWare");
+    } finally {
+      setTwSyncLoading(false);
+    }
+  };
+
+  const ejecutarAnalisisHackathon = async () => {
+    if (!form.nombre_visitante.trim()) {
+      setError("Indique nombre del visitante antes del análisis IA.");
+      return;
+    }
+    setHackathonLoading(true);
+    setError(null);
+    try {
+      const data = await analisisHackathonCompleto({
+        nombre_visitante: form.nombre_visitante,
+        empresa: form.empresa_proveedor || "Invitado",
+        cedula: form.cedula || undefined,
+        rostro_b64: fotoRostro,
+        cedula_b64: fotoCedula,
+        usar_snapshots_bridge: true,
+      });
+      setHackathonResult(data);
+    } catch (err) {
+      setError(
+        "Análisis hackathon: " + (err instanceof Error ? err.message : "Error"),
+      );
+    } finally {
+      setHackathonLoading(false);
+    }
   };
 
   const consultarCedulaClick = async () => {
@@ -713,16 +1026,22 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     if (!ced || ced.length < 5) return;
     setBuscandoCedula(true);
     setError(null);
+    setInvitacionAviso(null);
+    setCheckoutOk(null);
     try {
       const data = await scraperCedula(ced);
       setForm((prev) => ({
         ...prev,
-        nombre_visitante: prev.nombre_visitante || data.visitor_name || "",
-        empresa_proveedor: prev.empresa_proveedor || data.company || "",
+        nombre_visitante: data.visitor_name || "",
+        empresa_proveedor: data.company || prev.empresa_proveedor || "",
       }));
       await fetchHistorial(ced);
+      await revisarVisitaDentro(ced);
+      await cargarInvitacionPorCedula(ced);
     } catch {
       await fetchHistorial(ced);
+      await revisarVisitaDentro(ced);
+      await cargarInvitacionPorCedula(ced);
     } finally {
       setBuscandoCedula(false);
     }
@@ -789,13 +1108,23 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
     setForm({ ...form, motivo_visita: updated });
   };
 
-  const tipoVisitantesOpts = [
-    { label: "Visitante", val: "Visitante" },
-    { label: "Proveedor", val: "Proveedor" },
-    { label: "Airbnb", val: "Airbnb" },
-    { label: "Empleado", val: "Empleado de Servicio" },
-    { label: "Residente", val: "Residente" },
+  const appendMotivoVoz = (texto: string) => {
+    const prev = form.motivo_visita ? form.motivo_visita.trim() : "";
+    const updated = prev ? `${prev}. ${texto}` : texto;
+    setForm({ ...form, motivo_visita: updated });
+  };
+
+  const tipoVisitantesVals = [
+    "Visitante",
+    "Proveedor",
+    "Airbnb",
+    "Empleado de Servicio",
+    "Residente",
   ];
+  const tipoVisitantesOpts = tipoVisitantesVals.map((val, i) => ({
+    val,
+    label: t.visitorTypes[i] || val,
+  }));
 
   const filteredActiveVisitors = activeVisitors.filter(v => {
     const q = searchQuery.toLowerCase();
@@ -901,9 +1230,52 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                     onClick={() => setShowScanner(true)}
                     className="flex-1 py-3 px-4 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg flex items-center justify-center gap-2 border border-indigo-500/25 cursor-pointer transition-all animate-pulse"
                   >
-                    <span>📷</span> Escanear Pase QR de Invitado
+                    <span>📷</span> {t.scanQr}
                   </button>
                 </div>
+
+                {checkoutOk && (
+                  <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+                    ✓ {checkoutOk}
+                  </div>
+                )}
+
+                {visitaActivaDentro && (
+                  <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-4 space-y-3">
+                    <p className="text-sm font-bold text-amber-200">{t.insideBannerTitle}</p>
+                    <p className="text-xs text-amber-100/90">
+                      <strong>{visitaActivaDentro.visitor_name || form.nombre_visitante}</strong>
+                      {visitaActivaDentro.timestamp && (
+                        <>
+                          {" "}
+                          — ingreso{" "}
+                          {formatFechaGuayaquil(visitaActivaDentro.timestamp)}
+                        </>
+                      )}
+                      {visitaActivaDentro.torre && (
+                        <> · {visitaActivaDentro.torre} {visitaActivaDentro.departamento}</>
+                      )}
+                    </p>
+                    <p className="text-xs text-slate-300">{t.insideBannerBody}</p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={handleConfirmarSalida}
+                        className="rounded-lg bg-rose-600 hover:bg-rose-500 px-4 py-2 text-xs font-bold text-white"
+                      >
+                        {t.confirmExitBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVisitaActivaDentro(null)}
+                        className="rounded-lg border border-white/20 px-4 py-2 text-xs text-slate-300 hover:bg-white/5"
+                      >
+                        {t.continueEntryBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Visitor Type */}
                 <div>
@@ -935,9 +1307,9 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                       onChange={(e) => setTipoDocumento(e.target.value)}
                       className="w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2.5 text-xs outline-none focus:border-sky-500 text-white"
                     >
-                      <option value="Cedula">Cédula</option>
-                      <option value="Pasaporte">Pasaporte</option>
-                      <option value="Licencia">Licencia</option>
+                      <option value="Cedula">{t.docCedula}</option>
+                      <option value="Pasaporte">{t.docPassport}</option>
+                      <option value="Licencia">{t.docLicense}</option>
                     </select>
                   </div>
 
@@ -971,15 +1343,42 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                   </div>
 
                   {nacionalidad === "Extranjero" ? (
-                    <div>
+                    <div className="relative">
                       <label className="block text-xs text-slate-400 mb-1 font-semibold">{t.countryOrigin}</label>
                       <input
                         type="text"
+                        list="paises-list"
                         value={paisOrigen}
-                        onChange={(e) => setPaisOrigen(e.target.value)}
-                        placeholder="Ej. Colombia"
+                        onChange={(e) => {
+                          setPaisOrigen(e.target.value);
+                          setShowPaisList(true);
+                        }}
+                        onFocus={() => setShowPaisList(true)}
+                        onBlur={() => window.setTimeout(() => setShowPaisList(false), 200)}
+                        placeholder={lang === "es" ? "Escribe: Col…" : "Type: Col…"}
                         className="w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2 text-xs outline-none focus:border-sky-500 text-white"
                       />
+                      <datalist id="paises-list">
+                        {filtrarPaises(paisOrigen).map((p) => (
+                          <option key={p} value={p} />
+                        ))}
+                      </datalist>
+                      {showPaisList && filtrarPaises(paisOrigen).length > 0 && (
+                        <ul className="absolute z-20 mt-1 w-full max-h-32 overflow-auto rounded-lg border border-white/10 bg-slate-900 text-xs shadow-xl">
+                          {filtrarPaises(paisOrigen).map((p) => (
+                            <li
+                              key={p}
+                              className="px-3 py-1.5 hover:bg-sky-600 cursor-pointer"
+                              onMouseDown={() => {
+                                setPaisOrigen(p);
+                                setShowPaisList(false);
+                              }}
+                            >
+                              {p}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                   ) : (
                     <div className="opacity-40">
@@ -1110,6 +1509,11 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                             {buscandoPlaca ? "..." : "🔍"}
                           </button>
                         </div>
+                        {placaAviso && (
+                          <p className="text-[9px] text-amber-300/90 mt-1 leading-snug">
+                            {placaAviso}
+                          </p>
+                        )}
                       </div>
                       <Field
                         label={t.colorLabel}
@@ -1129,7 +1533,10 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
 
                 {/* Motive & Predefined Motives */}
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1 font-semibold">{t.motiveLabel}</label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs text-slate-400 font-semibold">{t.motiveLabel}</label>
+                    <VoiceMotivoInput lang={lang} onText={appendMotivoVoz} disabled={loading} />
+                  </div>
                   <textarea
                     value={form.motivo_visita}
                     onChange={(e) => setForm({ ...form, motivo_visita: e.target.value })}
@@ -1232,6 +1639,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                                 required
                                 value={acomp.cedula}
                                 onChange={(e) => handleCompanionChange(idx, "cedula", e.target.value.replace(/[^\w]/g, ""))}
+                                onBlur={(e) => lookupCompanionCedula(idx, e.target.value)}
                                 placeholder="0912345678"
                                 className="w-full rounded bg-slate-900 border border-white/10 px-1.5 py-1 text-[11px] text-white"
                               />
@@ -1286,12 +1694,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
 
                     <div className="grid gap-2 sm:grid-cols-3">
                       {historialPrevio.slice(0, 3).map((h, idx) => {
-                        const dateStr = new Date(h.timestamp).toLocaleString("es-EC", {
-                          day: "2-digit",
-                          month: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit"
-                        });
+                        const dateStr = formatFechaGuayaquil(h.timestamp);
                         return (
                           <button
                             key={idx}
@@ -1315,11 +1718,26 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                 )}
 
                 {/* Webcam Panel */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Face Camera */}
+                {cameraError && (
+                  <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200 space-y-2">
+                    <p>{t.cameraError}: {cameraError}</p>
+                    <button
+                      type="button"
+                      onClick={() => refreshDevices()}
+                      className="rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white"
+                    >
+                      {t.cameraRetry}
+                    </button>
+                  </div>
+                )}
+                <div
+                  className={`grid grid-cols-1 gap-4 ${showDualPanels ? "md:grid-cols-2" : ""}`}
+                >
                   <div className="rounded-xl overflow-hidden border border-white/10 bg-black p-3 space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400">{t.faceCam}</span>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                        {showDualPanels ? t.faceCam : "📷 Cámara"}
+                      </span>
                       {devices.length > 1 && (
                         <select
                           value={deviceIdRostro}
@@ -1335,14 +1753,17 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                       )}
                     </div>
                     <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
-                      <Webcam
-                        key={deviceIdRostro}
-                        ref={webcamRostroRef}
-                        audio={false}
-                        screenshotFormat="image/jpeg"
-                        videoConstraints={{ deviceId: deviceIdRostro ? { exact: deviceIdRostro } : undefined }}
-                        className="w-full h-full object-cover"
-                      />
+                      {cameraReady && (
+                        <Webcam
+                          key={`rostro-${deviceIdRostro}`}
+                          ref={webcamRostroRef}
+                          audio={false}
+                          screenshotFormat="image/jpeg"
+                          videoConstraints={videoConstraintsRostro}
+                          mirrored
+                          className="w-full h-full object-cover"
+                        />
+                      )}
                     </div>
                     <div className="flex gap-2">
                       <button
@@ -1352,40 +1773,75 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                       >
                         {t.captureFace}
                       </button>
+                      {!showDualPanels && (
+                        <button
+                          type="button"
+                          onClick={capturarCedula}
+                          className="flex-1 rounded-lg bg-teal-600 py-1.5 text-xs font-semibold hover:bg-teal-500 text-white"
+                        >
+                          {t.captureId}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={analizarCaptura}
-                        disabled={analizando || !fotoRostro}
+                        disabled={analizando || !fotoRostro || !fotoCedula}
                         className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold hover:bg-indigo-500 text-white"
                       >
                         {analizando ? t.analyzing : t.analyzeBtn}
                       </button>
                     </div>
+                    {!showDualPanels && (
+                      <p className="text-[10px] text-slate-500">{t.singleCameraHint}</p>
+                    )}
+                    {showDualPanels && samePhysicalCamera && (
+                      <p className="text-[10px] text-amber-400">
+                        Elija cámaras distintas en cada selector para ver dos vistas en vivo.
+                      </p>
+                    )}
                   </div>
 
-                  {/* ID Camera */}
-                  <div className="rounded-xl overflow-hidden border border-white/10 bg-black p-3 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-teal-400">{t.idCam}</span>
+                  {showDualPanels && (
+                    <div className="rounded-xl overflow-hidden border border-white/10 bg-black p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-teal-400">
+                          {t.idCam}
+                        </span>
+                        {devices.length > 1 && (
+                          <select
+                            value={deviceIdCedula}
+                            onChange={(e) => setDeviceIdCedula(e.target.value)}
+                            className="text-[9px] bg-slate-900 border border-white/10 rounded px-1 py-0.5 text-white max-w-[110px]"
+                          >
+                            {devices.map((device, i) => (
+                              <option key={device.deviceId} value={device.deviceId}>
+                                {device.label || `Cam ${i + 1}`}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
+                        {cameraReady && (
+                          <Webcam
+                            key={`cedula-${deviceIdCedula}`}
+                            ref={webcamCedulaRef}
+                            audio={false}
+                            screenshotFormat="image/jpeg"
+                            videoConstraints={videoConstraintsCedula}
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={capturarCedula}
+                        className="w-full rounded-lg bg-teal-600 py-1.5 text-xs font-semibold hover:bg-teal-500 text-white"
+                      >
+                        {t.captureId}
+                      </button>
                     </div>
-                    <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
-                      <Webcam
-                        key={deviceIdCedula}
-                        ref={webcamCedulaRef}
-                        audio={false}
-                        screenshotFormat="image/jpeg"
-                        videoConstraints={{ deviceId: deviceIdCedula ? { exact: deviceIdCedula } : undefined }}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={capturarCedula}
-                      className="w-full rounded-lg bg-teal-600 py-1.5 text-xs font-semibold hover:bg-teal-500 text-white"
-                    >
-                      {t.captureId}
-                    </button>
-                  </div>
+                  )}
                 </div>
 
                 {/* Image Previews */}
@@ -1406,12 +1862,37 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                   </div>
                 )}
 
-                {analisisSnapshot && (
-                  <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 text-xs text-indigo-200">
+                {visionResult && (
+                  <div className={`rounded-xl border p-3 text-xs ${
+                    visionResult.veredicto === "acceso"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-100"
+                  }`}>
                     <p className="font-bold mb-1">{t.riskAnalysisTitle}</p>
-                    <p>Riesgo: {analisisSnapshot.analisis_riesgo.score_riesgo}/100 — {analisisSnapshot.analisis_riesgo.recomendacion}</p>
-                    <p className="text-slate-400 mt-1">{analisisSnapshot.analisis_riesgo.observaciones}</p>
+                    <GatewayUsedBadge
+                      gateway={visionResult.gateway_inteligencia}
+                      fuentes={visionResult.fuentes}
+                    />
+                    <p className="mt-2">{visionResult.resumen}</p>
+                    <p className="mt-1">
+                      {visionResult.match_facial?.mismo_individuo !== false ? t.matchOk : t.matchFail}
+                      {" · "}
+                      {lang === "es" ? "Confianza" : "Confidence"}: {visionResult.match_facial?.confianza ?? 0}%
+                    </p>
+                    {visionResult.match_facial?.observaciones && (
+                      <p className="text-slate-400 mt-1">{visionResult.match_facial.observaciones}</p>
+                    )}
+                    <VisionVerificationPanel
+                      verificacion={visionResult.verificacion}
+                      serpFlags={visionResult.serp_flags}
+                    />
                   </div>
+                )}
+
+                {invitacionAviso && (
+                  <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+                    {invitacionAviso}
+                  </p>
                 )}
 
                 {error && (
@@ -1422,7 +1903,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
 
                 {buscandoCedula && (
                   <p className="text-xs text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded-lg px-3 py-2">
-                    Consultando Registro Civil / SRI...
+                    {t.queryingRegistry}
                   </p>
                 )}
 
@@ -1534,71 +2015,149 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                     </div>
                   </div>
                 ) : (
-                  <button
-                    type="submit"
-                    disabled={loading || !form.empresa_proveedor.trim()}
-                    className="w-full rounded-xl bg-emerald-600 py-3.5 font-bold hover:bg-emerald-500 disabled:opacity-50 text-white shadow-lg text-xs tracking-wider uppercase cursor-pointer"
-                  >
-                    {loading ? t.submitting : t.submitBtn}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={hackathonLoading}
+                      onClick={() => void ejecutarAnalisisHackathon()}
+                      className="w-full rounded-xl bg-indigo-600/90 py-3 font-bold hover:bg-indigo-500 disabled:opacity-50 text-white text-xs tracking-wider uppercase mb-2"
+                    >
+                      {hackathonLoading
+                        ? "Analizando vía AIML…"
+                        : "Demo hackathon (gasta créditos AIML)"}
+                    </button>
+                    <div className="rounded-xl border border-violet-500/30 bg-violet-500/5 p-3 space-y-2 mb-2">
+                      <p className="text-[10px] font-bold text-violet-300 uppercase tracking-wider">
+                        Prueba TriggerWare (workflows)
+                      </p>
+                      <p className="text-[9px] text-slate-500 leading-snug">
+                        Local: guarda alertas en SQLite. Cloudflare (opcional): expone solo API :8001
+                        para el custom connector — las cámaras Hikvision siguen en :8081 local.
+                        «Probar» inserta + poll; «Sincronizar» solo poll con TriggerWare.
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={twNivel}
+                          onChange={(e) => setTwNivel(e.target.value)}
+                          className="rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-[10px] text-white"
+                        >
+                          <option value="BAJO">Riesgo BAJO</option>
+                          <option value="MEDIO">Riesgo MEDIO</option>
+                          <option value="ALTO">Riesgo ALTO</option>
+                        </select>
+                        <select
+                          value={twConector}
+                          onChange={(e) => setTwConector(e.target.value)}
+                          className="rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-[10px] text-white"
+                        >
+                          <option value="bizfile_search">bizfile_search</option>
+                          <option value="sec_filings">sec_filings</option>
+                          <option value="jira_issues">jira_issues</option>
+                          <option value="github_issues">github_issues</option>
+                          <option value="salesforce_opportunities">salesforce_opportunities</option>
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={twLoading || !form.empresa_proveedor.trim()}
+                          onClick={() => void ejecutarPruebaTriggerWare()}
+                          className="rounded-lg bg-violet-600 py-2 text-[10px] font-bold text-white hover:bg-violet-500 disabled:opacity-50"
+                        >
+                          {twLoading ? "Probando…" : "⚡ Probar"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={twSyncLoading}
+                          onClick={() => void ejecutarSyncTriggerWare()}
+                          className="rounded-lg bg-indigo-600 py-2 text-[10px] font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          {twSyncLoading ? "Sync…" : "🔄 Sincronizar"}
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={loading || !form.empresa_proveedor.trim()}
+                      className="w-full rounded-xl bg-emerald-600 py-3.5 font-bold hover:bg-emerald-500 disabled:opacity-50 text-white shadow-lg text-xs tracking-wider uppercase cursor-pointer"
+                    >
+                      {loading ? t.submitting : t.submitBtn}
+                    </button>
+                  </>
                 )}
               </form>
+
+              {twResult && (
+                <div className="rounded-xl border border-violet-500/40 bg-violet-500/10 p-4 text-xs space-y-2">
+                  <p className="font-bold text-violet-300">
+                    TriggerWare — {twResult.modo === "poll" ? "sincronización" : "prueba"}
+                  </p>
+                  {twResult.resumen_ejecutivo ? (
+                    <>
+                      <p className="text-violet-100">{twResult.resumen_ejecutivo.mensaje_corto}</p>
+                      <ul className="space-y-1.5 text-slate-300">
+                        {(twResult.resumen_ejecutivo.pasos || []).map(
+                          (p: { paso: number; titulo: string; ok: boolean; detalle: string }) => (
+                            <li key={p.paso} className="flex gap-2">
+                              <span>{p.ok ? "✅" : "⚠️"}</span>
+                              <span>
+                                <strong>{p.titulo}:</strong> {p.detalle}
+                              </span>
+                            </li>
+                          ),
+                        )}
+                      </ul>
+                      <p className="text-slate-500 border-t border-white/10 pt-2">
+                        Jira: {twResult.resumen_ejecutivo.donde_ver_jira}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      {twResult.mensaje && <p className="text-slate-300">{twResult.mensaje}</p>}
+                      <p className={twResult.poll?.ok ? "text-emerald-400" : "text-amber-300"}>
+                        Alerta local: {twResult.alerta_local?.ok ? "OK" : "—"} · Poll:{" "}
+                        {twResult.poll?.ok
+                          ? twResult.poll.hay_novedades
+                            ? `${twResult.poll.added?.length} delta(s)`
+                            : "sin novedades"
+                          : "error"}
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {hackathonResult?.risk_card && (
+                <div className="rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-4 text-xs space-y-2">
+                  <p className="font-bold text-indigo-300 uppercase tracking-wider">
+                    AI/ML API — {hackathonResult.powered_by}
+                  </p>
+                  {hackathonResult.plan_orquestacion?.plan && (
+                    <p className="text-[10px] text-slate-400">
+                      Orquestador ({hackathonResult.plan_orquestacion.orquestador}):{" "}
+                      {(hackathonResult.plan_orquestacion.plan as any[])
+                        .map((s) => `${s.fase}→${s.modelo}`)
+                        .join(" · ")}
+                    </p>
+                  )}
+                  <p>
+                    Score: {hackathonResult.risk_card.score_riesgo} ·{" "}
+                    {hackathonResult.risk_card.nivel} ·{" "}
+                    {hackathonResult.risk_card.recomendacion}
+                  </p>
+                  <p className="text-slate-300">{hackathonResult.risk_card.justificacion}</p>
+                  {hackathonResult.validacion_visual?.alerta && (
+                    <p className="text-amber-300">Visión: {hackathonResult.validacion_visual.alerta}</p>
+                  )}
+                </div>
+              )}
 
               {resultado && <RiskCardPanel resultado={resultado} lang={lang} />}
             </div>
 
-            {/* Hikvision preview column */}
             <div className="space-y-6">
-              <div className="rounded-2xl border border-white/10 bg-slate-900 p-5 space-y-4">
-                <div className="flex items-center justify-between border-b border-white/5 pb-2">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-sky-400">📹 Cámaras de Red (Túnel Local)</h2>
-                  <button
-                    onClick={fetchHikvisionSnaps}
-                    disabled={cargandoHik}
-                    className="text-[10px] text-sky-400 border border-sky-400/20 bg-sky-400/5 px-2 py-1 rounded hover:bg-sky-400/10"
-                  >
-                    {cargandoHik ? "..." : "🔄"}
-                  </button>
-                </div>
-
-                <div className="space-y-4">
-                  {/* Camera LPR */}
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between items-center text-[10px] text-slate-400">
-                      <span>🚗 Garita Vehicular (LPR)</span>
-                      <span className="text-[9px] font-mono bg-slate-950 px-1 py-0.5 rounded">192.168.1.10</span>
-                    </div>
-                    <div className="relative aspect-video rounded-xl overflow-hidden border border-white/10 bg-black flex items-center justify-center text-xs text-slate-500">
-                      {hikSnaps && hikSnaps.lpr?.base64 ? (
-                        <img src={`data:image/jpeg;base64,${hikSnaps.lpr.base64}`} className="w-full h-full object-cover" />
-                      ) : (
-                        <div className="text-center p-3">
-                          <p>📷 No Signal</p>
-                          <p className="text-[9px] text-slate-600 mt-1">Local stream offline</p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Camera Door */}
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between items-center text-[10px] text-slate-400">
-                      <span>👤 Lobby Peatonal (Portero)</span>
-                      <span className="text-[9px] font-mono bg-slate-950 px-1 py-0.5 rounded">192.168.1.11</span>
-                    </div>
-                    <div className="relative aspect-video rounded-xl overflow-hidden border border-white/10 bg-black flex items-center justify-center text-xs text-slate-500">
-                      {hikSnaps && hikSnaps.puerta?.base64 ? (
-                        <img src={`data:image/jpeg;base64,${hikSnaps.puerta.base64}`} className="w-full h-full object-cover" />
-                      ) : (
-                        <div className="text-center p-3">
-                          <p>📷 No Signal</p>
-                          <p className="text-[9px] text-slate-600 mt-1">Local stream offline</p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <IntelligenceModeToggle compact />
+              <HikvisionPanel pollMs={5000} />
             </div>
           </div>
         ) : (
@@ -1620,7 +2179,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
             </div>
 
             {cargandoActivos ? (
-              <p className="text-xs text-slate-400 animate-pulse text-center py-8">Cargando visitantes...</p>
+              <p className="text-xs text-slate-400 animate-pulse text-center py-8">{t.loadingVisitors}</p>
             ) : filteredActiveVisitors.length === 0 ? (
               <p className="text-xs text-slate-500 text-center py-8 italic">{t.noActiveVisitors}</p>
             ) : (
@@ -1628,26 +2187,26 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                 <table className="w-full text-xs text-left text-slate-300">
                   <thead className="text-[10px] uppercase bg-white/5 text-slate-400">
                     <tr>
-                      <th scope="col" className="px-4 py-2.5">Visitante</th>
-                      <th scope="col" className="px-4 py-2.5">Documento</th>
-                      <th scope="col" className="px-4 py-2.5">Empresa</th>
-                      <th scope="col" className="px-4 py-2.5">Destino</th>
-                      <th scope="col" className="px-4 py-2.5">Ingreso</th>
-                      <th scope="col" className="px-4 py-2.5">Estado</th>
-                      <th scope="col" className="px-4 py-2.5 text-right">Acción</th>
+                      <th scope="col" className="px-4 py-2.5">{t.colVisitor}</th>
+                      <th scope="col" className="px-4 py-2.5">{t.colDocument}</th>
+                      <th scope="col" className="px-4 py-2.5">{t.colCompany}</th>
+                      <th scope="col" className="px-4 py-2.5">{t.colDestination}</th>
+                      <th scope="col" className="px-4 py-2.5">{t.colEntry}</th>
+                      <th scope="col" className="px-4 py-2.5">{t.colStatus}</th>
+                      <th scope="col" className="px-4 py-2.5 text-right">{t.colAction}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5">
                     {filteredActiveVisitors.map((v) => {
-                      const dateStr = new Date(v.timestamp).toLocaleString("es-EC", {
-                        day: "2-digit",
-                        month: "2-digit",
-                        hour: "2-digit",
-                        minute: "2-digit"
-                      });
+                      const dateStr = formatFechaGuayaquil(v.timestamp);
                       return (
                         <tr key={v.id} className="hover:bg-white/5 transition-colors">
-                          <td className="px-4 py-3 font-semibold text-white">{v.visitor_name || "S/N"}</td>
+                          <td className="px-4 py-3 font-semibold text-white">
+                            {v.visitor_name || "S/N"}
+                            {v.es_acompanante && (
+                              <span className="ml-1 text-[9px] text-amber-400">({t.companionTag})</span>
+                            )}
+                          </td>
                           <td className="px-4 py-3 font-mono text-slate-400">{v.cedula || "—"}</td>
                           <td className="px-4 py-3">{v.empresa_proveedor}</td>
                           <td className="px-4 py-3 font-medium text-sky-400">{v.torre ? `${v.torre} - ${v.departamento}` : v.departamento || "—"}</td>
@@ -1659,7 +2218,7 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
                           </td>
                           <td className="px-4 py-3 text-right">
                             <button
-                              onClick={() => handleMarcarSalida(v.id)}
+                              onClick={() => handleMarcarSalida(v.id, v.visita_padre_id)}
                               className="bg-rose-600/15 border border-rose-500/30 hover:bg-rose-600 hover:text-white px-2.5 py-1 rounded text-[10px] font-bold transition-all text-rose-400"
                             >
                               {t.markExitBtn}
@@ -1694,8 +2253,23 @@ export default function GuardianScreen({ user, onBack }: GuardianScreenProps) {
             ) : (
               <div id="qr-reader" className="bg-slate-950 rounded-xl overflow-hidden border border-white/5"></div>
             )}
+            <label className="block text-center">
+              <span className="inline-block cursor-pointer text-xs font-semibold text-sky-400 hover:text-sky-300 border border-sky-500/30 rounded-lg px-3 py-2">
+                Subir foto del QR
+              </span>
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleQrImageUpload(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
             <p className="text-[10px] text-slate-500 text-center leading-relaxed">
-              Muestra el código QR recibido en el correo frente a la cámara o sube un screenshot de tu celular.
+              Use la cámara en buena luz o suba una captura nítida del correo. El código incluye el prefijo VIGILOS.
             </p>
           </div>
         </div>
@@ -1737,6 +2311,8 @@ function Field({
 }
 
 function RiskCardPanel({ resultado, lang }: { resultado: NuevaVisitaResponse; lang: "es" | "en" }) {
+  const [jiraLoading, setJiraLoading] = useState(false);
+  const [jiraMsg, setJiraMsg] = useState<string | null>(null);
   const card = resultado.risk_card;
   const sri = resultado.detalle?.sri;
   const vehiculo = resultado.detalle?.vehiculo;
@@ -1808,6 +2384,56 @@ function RiskCardPanel({ resultado, lang }: { resultado: NuevaVisitaResponse; la
       <p className="text-xs leading-relaxed text-slate-200 bg-black/30 rounded-xl p-3 border border-white/5">
         {resultado.reporte_guardia}
       </p>
+
+      <button
+        type="button"
+        disabled={jiraLoading || !resultado.reporte_guardia}
+        onClick={() => {
+          void (async () => {
+            setJiraLoading(true);
+            setJiraMsg(null);
+            try {
+              const r = await guardarReporteJira({
+                visitante: sri?.visitor_name || "Visitante",
+                empresa: resultado.empresa_proveedor,
+                reporte: resultado.reporte_guardia || "",
+                score: resultado.score,
+                nivel: card?.nivel,
+                decision: resultado.decision,
+                visita_id: card?.visita_id,
+              });
+              const link = r.jira_directo?.issue_url;
+              setJiraMsg(
+                r.mensaje +
+                  (link ? ` Abrir: ${link}` : ""),
+              );
+            } catch (e) {
+              setJiraMsg(e instanceof Error ? e.message : "Error Jira");
+            } finally {
+              setJiraLoading(false);
+            }
+          })();
+        }}
+        className="w-full rounded-xl bg-violet-700/80 py-2.5 text-xs font-bold text-white hover:bg-violet-600 disabled:opacity-50"
+      >
+        {jiraLoading
+          ? "Enviando a TriggerWare…"
+          : "📋 Guardar reporte en Jira vía TriggerWare"}
+      </button>
+      {jiraMsg && (
+        <p className="text-[10px] text-violet-200/90 leading-snug">{jiraMsg}</p>
+      )}
+
+      <IntelligenceBadge
+        fuente={card?.reporte_fuente}
+        gateway={
+          resultado.gateway_inteligencia === "direct"
+            ? "direct"
+            : card?.reporte_fuente === "aiml_api"
+              ? "api.aimlapi.com"
+              : undefined
+        }
+      />
 
       <p className="text-[10px] text-slate-500">
         ID: {card?.visita_id} · {resultado.tipo_garita}

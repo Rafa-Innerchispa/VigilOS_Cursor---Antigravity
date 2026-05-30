@@ -1,12 +1,34 @@
-@echo off
-echo Deteniendo procesos VigilOS_Cursor en puertos 8001 y 5175...
+﻿@echo off
+setlocal EnableExtensions
+title Detener VIGILOS_ANTIGRAVITY
 
-for %%P in (8001 5175) do (
-  for /f "tokens=5" %%a in ('netstat -ano ^| findstr :%%P ^| findstr LISTENING') do (
-    echo Matando PID %%a (puerto %%P)
-    taskkill /PID %%a /F >nul 2>&1
-  )
+pushd "%~dp0.."
+if errorlevel 1 (
+  echo [ERROR] No se puede acceder a la carpeta del proyecto
+  pause
+  exit /b 1
 )
 
-docker compose -f "%~dp0..\docker-compose.cursor.yml" down >nul 2>&1
-echo Listo.
+echo =================================================================
+echo   DETENIENDO VIGILOS_ANTIGRAVITY
+echo =================================================================
+
+taskkill /FI "WINDOWTITLE eq VIGILOS_ANTIGRAVITY Backend*" /F >nul 2>&1
+taskkill /FI "WINDOWTITLE eq VIGILOS_ANTIGRAVITY Frontend*" /F >nul 2>&1
+taskkill /FI "WINDOWTITLE eq VIGILOS_ANTIGRAVITY Bridge*" /F >nul 2>&1
+
+call "%~dp0lib_detener_puertos.bat" 8000 5173 8080
+
+if /I "%~1"=="--todo" call "%~dp0lib_detener_puertos.bat" 8001 5175 8081
+
+where docker >nul 2>&1
+if not errorlevel 1 docker compose -f docker-compose.cursor.yml down >nul 2>&1
+
+popd
+
+echo.
+echo Listo. Puertos Cursor liberados.
+echo   Para arrancar: iniciar_VIGILOS_ANTIGRAVITY.bat
+echo =================================================================
+if /I not "%~1"=="silent" pause
+exit /b 0

@@ -1,46 +1,102 @@
-@echo off
-setlocal EnableExtensions
-title VigilOS_Cursor Launcher
+﻿@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+title VIGILOS_ANTIGRAVITY Launcher
 
-set "ROOT=%~dp0.."
-for %%I in ("%ROOT%") do set "ROOT=%%~fI"
-
-set "BACKEND_PORT=8001"
-set "FRONTEND_PORT=5175"
-set "BRIDGE_PORT=8081"
-
-echo =================================================================
-echo   VIGILOS_CURSOR - Linea independiente (puertos %BACKEND_PORT% / %FRONTEND_PORT%)
-echo =================================================================
-echo Raiz: %ROOT%
-echo.
-
-if exist "%ROOT%\.env" (
-  echo [+] Usando %ROOT%\.env
-) else (
-  echo [!] Falta .env - copia .env.cursor.example a .env
+REM Modo normal = sin ventanas (VBS). Modo debug = ventanas CMD visibles.
+if /I not "%~1"=="debug" (
+  wscript.exe "%~dp0iniciar_VIGILOS_ANTIGRAVITY.vbs"
+  exit /b %ERRORLEVEL%
 )
 
-echo [+] Backend FastAPI :%BACKEND_PORT%
-start "VigilOS_Cursor Backend" cmd /k "cd /d \"%ROOT%\backend\" && set PYTHONPATH=src && set PORT=%BACKEND_PORT% && .venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port %BACKEND_PORT%"
+pushd "%~dp0.."
+if errorlevel 1 (
+  echo [ERROR] Ruta del proyecto no accesible
+  pause
+  exit /b 1
+)
+set "ROOT=%CD%"
 
-timeout /t 3 /nobreak >nul
+set "BACKEND_PORT=8000"
+set "FRONTEND_PORT=5173"
+set "BRIDGE_PORT=8080"
 
-echo [+] Frontend Vite :%FRONTEND_PORT%
-start "VigilOS_Cursor Frontend" cmd /k "cd /d \"%ROOT%\frontend\" && set VITE_API_BASE_URL=http://localhost:%BACKEND_PORT% && npm run dev -- --port %FRONTEND_PORT% --strictPort"
-
-timeout /t 2 /nobreak >nul
-
-echo [+] Bridge Docker :%BRIDGE_PORT% (opcional)
-start "VigilOS_Cursor Bridge" cmd /k "cd /d \"%ROOT%\" && docker compose -f docker-compose.cursor.yml up"
-
+echo =================================================================
+echo   VIGILOS_ANTIGRAVITY - Inicio automatico
+echo   Raiz: %ROOT%
+echo   Puertos %BACKEND_PORT% / %FRONTEND_PORT%
+echo =================================================================
 echo.
-echo URLs locales:
-echo   Frontend: http://localhost:%FRONTEND_PORT%
-echo   Backend:  http://localhost:%BACKEND_PORT%/health
-echo   Bridge:   http://localhost:%BRIDGE_PORT%/health
-echo.
-echo Para QR en celular (HTTPS):
-echo   npx cloudflared tunnel --url http://localhost:%FRONTEND_PORT%
-echo.
+
+call "%ROOT%\scripts\detener_VIGILOS_ANTIGRAVITY.bat" silent
+ping 127.0.0.1 -n 3 >nul
+
+if not exist "%ROOT%\.env" call "%ROOT%\scripts\preparar_entorno_cursor.bat" silent
+if not exist "%ROOT%\backend\.venv\Scripts\python.exe" call "%ROOT%\scripts\preparar_entorno_cursor.bat" silent
+if not exist "%ROOT%\frontend\node_modules\vite\package.json" call "%ROOT%\scripts\preparar_entorno_cursor.bat" silent
+
+echo [1/3] Backend :%BACKEND_PORT%
+start "VIGILOS_ANTIGRAVITY Backend" /D "%ROOT%" cmd /k call scripts\run_backend_cursor.bat
+
+echo Esperando backend (hasta 60 s)...
+set /a _w=0
+:wait_backend
+curl -sf "http://127.0.0.1:%BACKEND_PORT%/health" >nul 2>&1
+if not errorlevel 1 goto backend_ok
+powershell -NoProfile -Command "try{(Invoke-WebRequest -Uri 'http://127.0.0.1:%BACKEND_PORT%/health' -UseBasicParsing -TimeoutSec 2).StatusCode; exit 0}catch{exit 1}" >nul 2>&1
+if not errorlevel 1 goto backend_ok
+set /a _w+=1
+if !_w! geq 60 goto backend_fail
+ping 127.0.0.1 -n 2 >nul
+goto wait_backend
+
+:backend_fail
+echo [ERROR] Backend no respondio. Vea la ventana "VIGILOS_ANTIGRAVITY Backend".
 pause
+popd
+exit /b 1
+
+:backend_ok
+echo [OK] Backend activo
+
+echo [2/3] Frontend :%FRONTEND_PORT%
+start "VIGILOS_ANTIGRAVITY Frontend" /D "%ROOT%" cmd /k call scripts\run_frontend_cursor.bat
+
+echo Esperando frontend...
+set /a _w=0
+:wait_front
+netstat -ano | findstr ":%FRONTEND_PORT% " | findstr LISTENING >nul 2>&1
+if not errorlevel 1 goto front_ok
+set /a _w+=1
+if !_w! geq 45 goto front_fail
+ping 127.0.0.1 -n 2 >nul
+goto wait_front
+
+:front_fail
+echo [ERROR] Frontend no abrio. Vea la ventana "VIGILOS_ANTIGRAVITY Frontend".
+pause
+popd
+exit /b 1
+
+:front_ok
+echo [OK] Frontend activo
+
+if exist "%ROOT%\bridge\main.py" (
+  echo [3/3] Bridge Hikvision :%BRIDGE_PORT% ^(Python local^)
+  start "VIGILOS_ANTIGRAVITY Bridge" /D "%ROOT%" cmd /k call scripts\run_bridge_cursor.bat
+) else (
+  echo [3/3] Bridge omitido - falta bridge\main.py
+)
+
+:after_bridge
+ping 127.0.0.1 -n 2 >nul
+start "" "http://localhost:%FRONTEND_PORT%"
+
+echo.
+echo =================================================================
+echo   LISTO      http://localhost:%FRONTEND_PORT%
+echo   Backend    http://localhost:%BACKEND_PORT%/health
+echo   Bridge     http://localhost:%BRIDGE_PORT%/health
+echo =================================================================
+popd
+if /I not "%~1"=="silent" pause
+exit /b 0

@@ -483,17 +483,234 @@ def _mock_placa(placa: str) -> dict[str, Any]:
     }
 
 
+def validar_placa_ecuatoriana(placa: str) -> bool:
+    import re
+
+    limpia = re.sub(r"[^A-Z0-9]", "", (placa or "").upper())
+    if len(limpia) < 6 or len(limpia) > 8:
+        return False
+    return bool(re.match(r"^[A-Z]{2,3}\d{3,4}$", limpia))
+
+
 async def consultar_placa(placa: str) -> dict[str, Any]:
     import re
-    placa_limpia = re.sub(r'[^a-zA-Z0-9]', '', placa).upper()
+
+    placa_limpia = re.sub(r"[^a-zA-Z0-9]", "", placa).upper()
     if not placa_limpia:
         return {
             "placa": placa,
             "status": "error",
-            "error": "Placa vacía o inválida"
+            "valida": False,
+            "error": "Placa vacía o inválida",
+        }
+    if not validar_placa_ecuatoriana(placa_limpia):
+        return {
+            "placa": placa_limpia,
+            "status": "error",
+            "valida": False,
+            "error": "Formato de placa ecuatoriana inválido (ej. ABC1234)",
         }
 
-    # Para el MVP, utilizamos la simulación determinista inteligente como contingencia perimetral,
-    # ya que la consulta directa del SRI/ANT tiene CAPTCHAs y protecciones antibot estrictas.
-    return _mock_placa(placa_limpia)
+    # Datos de vehículo: demo local (no hay API pública ANT en hackathon).
+    # Bright Data solo para OSINT web (SERP), nunca como "registro oficial" de placa.
+    resultado = _mock_placa(placa_limpia)
+    resultado["valida"] = True
+    resultado["status"] = "ok"
+    sandbox = os.getenv("BRIGHT_DATA_SANDBOX", "true").lower() in ("1", "true", "yes")
+    resultado["es_demo"] = True
+    resultado["mock"] = True
+    resultado["modo"] = "vehiculo_demo_local"
+    resultado["uso_bright_data"] = "ninguno"
+    resultado["aviso"] = (
+        "Marca, modelo y propietario son sugerencias de demostración (hash local). "
+        "No sustituyen consulta oficial ANT/SRI. Use la foto de placa y Gemini para validar en garita."
+    )
+
+    if os.getenv("BRIGHT_DATA_TOKEN") and os.getenv("PLACA_OSINT_SERP", "true").lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        try:
+            serp = await consultar_serp(
+                f"vehiculo placa {placa_limpia} ecuador noticias multas",
+                placa_limpia,
+            )
+            flags = detectar_flags_serp(serp)
+            resultado["osint_web"] = {
+                "fuente": "bright_data_serp_publico",
+                "sandbox": sandbox,
+                "keywords_riesgo": flags.get("keywords") or [],
+                "alertas_web": bool(flags.get("alertas_detectadas")),
+                "resultados_google": flags.get("resultados_aproximados", 0),
+            }
+            resultado["uso_bright_data"] = "solo_serp_noticias_publicas"
+            if flags.get("alertas_detectadas") and flags.get("keywords"):
+                resultado["aviso"] += (
+                    f" OSINT web: se encontraron términos {flags.get('keywords')} "
+                    "en búsqueda pública (no implica multa ANT confirmada)."
+                )
+            resultado["fuente"] = "vehiculo_demo+bright_serp_osint"
+        except Exception as exc:
+            resultado["serp_error"] = str(exc)
+            resultado["osint_web"] = {"error": str(exc)}
+
+    return resultado
+
+
+DATASETS_SCRAPE_URL = os.getenv(
+    "BRIGHT_DATA_DATASETS_URL", "https://api.brightdata.com/datasets/v3/scrape"
+)
+LINKEDIN_DATASET_ID = os.getenv(
+    "BRIGHT_DATA_LINKEDIN_DATASET_ID", "gd_l1viktj72bvl7buju0"
+).strip()
+SCRAPERS_ENABLED = os.getenv("BRIGHT_DATA_SCRAPERS_ENABLED", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MAX_LINKEDIN_URLS = int(os.getenv("BRIGHT_DATA_LINKEDIN_MAX_URLS", "3"))
+
+
+def dataset_scrapers_enabled() -> bool:
+    return SCRAPERS_ENABLED and bool(BRIGHT_DATA_TOKEN) and bool(LINKEDIN_DATASET_ID)
+
+
+def _normalizar_urls_linkedin(urls: list[str]) -> list[str]:
+    limpias: list[str] = []
+    for u in urls:
+        u = (u or "").strip()
+        if not u or "linkedin.com" not in u.lower():
+            continue
+        if u not in limpias:
+            limpias.append(u)
+        if len(limpias) >= MAX_LINKEDIN_URLS:
+            break
+    return limpias
+
+
+def _mock_linkedin_profiles(urls: list[str]) -> list[dict[str, Any]]:
+    filas = []
+    for url in urls:
+        slug = url.rstrip("/").split("/")[-1] or "perfil"
+        filas.append(
+            {
+                "url": url,
+                "name": f"Perfil demo ({slug})",
+                "position": "Representante comercial",
+                "current_company": "Empresa proveedora demo",
+                "modo": "sandbox",
+                "nota": "Sandbox Bright Data — pegue URL real y BRIGHT_DATA_SANDBOX=false para datos live",
+            }
+        )
+    return filas
+
+
+async def raspar_perfiles_linkedin(urls_perfiles: list[str]) -> dict[str, Any]:
+    """
+    Scraper Dataset Bright Data: perfiles LinkedIn estructurados (sync).
+    Requiere BRIGHT_DATA_TOKEN + BRIGHT_DATA_LINKEDIN_DATASET_ID en .env.
+    """
+    urls = _normalizar_urls_linkedin(urls_perfiles)
+    if not urls:
+        return {
+            "status": "error",
+            "error": "Sin URLs válidas de linkedin.com (máx. "
+            f"{MAX_LINKEDIN_URLS} por llamada)",
+        }
+    if not dataset_scrapers_enabled():
+        return {
+            "status": "disabled",
+            "error": "Scrapers deshabilitados o falta LINKEDIN_DATASET_ID",
+        }
+
+    if SANDBOX_MODE:
+        data = _mock_linkedin_profiles(urls)
+        return {
+            "status": "success",
+            "modo": "sandbox",
+            "fuente": "bright_data_linkedin_dataset_mock",
+            "data": data,
+            "aviso": "Activa datos reales con BRIGHT_DATA_SANDBOX=false y URLs de perfil válidas.",
+        }
+
+    headers = {
+        "Authorization": f"Bearer {BRIGHT_DATA_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = [{"url": u} for u in urls]
+    params = {
+        "dataset_id": LINKEDIN_DATASET_ID,
+        "notify": "false",
+        "include_errors": "true",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            response = await client.post(
+                DATASETS_SCRAPE_URL,
+                headers=headers,
+                json=payload,
+                params=params,
+            )
+            if response.status_code >= 400:
+                return {
+                    "status": "error",
+                    "code": response.status_code,
+                    "details": response.text[:500],
+                }
+            body = response.json()
+            return {
+                "status": "success",
+                "modo": "live",
+                "fuente": "bright_data_linkedin_dataset",
+                "data": body,
+            }
+    except Exception as exc:
+        logger.warning("LinkedIn dataset scrape: %s", exc)
+        return {"status": "exception", "details": str(exc)}
+
+
+async def buscar_redes_por_serp(
+    nombre: str,
+    empresa: str = "",
+) -> dict[str, Any]:
+    """
+    OSINT ligero sin scraper de Instagram: Google/SERP por nombre+empresa+red social.
+    Factible siempre; no reemplaza scraper dedicado de Meta.
+    """
+    q = f'"{nombre}" {empresa} site:linkedin.com OR site:instagram.com ecuador'
+    serp = await consultar_serp(q.strip(), None)
+    flags = detectar_flags_serp(serp)
+    organic = []
+    raw = serp.get("raw") if isinstance(serp.get("raw"), dict) else {}
+    for key in ("organic", "organic_results", "results"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            organic = val[:8]
+            break
+    enlaces = []
+    for r in organic:
+        if isinstance(r, dict):
+            link = r.get("link") or r.get("url") or ""
+            if link:
+                enlaces.append(
+                    {
+                        "titulo": r.get("title", ""),
+                        "url": link,
+                        "snippet": (r.get("snippet") or r.get("description") or "")[:300],
+                    }
+                )
+    return {
+        "status": "ok",
+        "query": q,
+        "enlaces": enlaces,
+        "alertas_web": bool(flags.get("alertas_detectadas")),
+        "keywords": flags.get("keywords") or [],
+        "modo": "serp_osint",
+        "nota_instagram": (
+            "Perfil Instagram estructurado requiere dataset ID propio en consola Bright Data; "
+            "aquí solo enlaces públicos vía búsqueda Google."
+        ),
+    }
 

@@ -33,3 +33,12 @@ Desktop.ini
 *.egg-info/
 .coverage
 htmlcov/
+
+# Copias de seguridad locales de la BD
+backups/
+
+# Local databases and development files
+*.db
+*.db-journal
+logs/
+scratch/

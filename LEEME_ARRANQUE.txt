@@ -1,0 +1,21 @@
+﻿VIGILOS_ANTIGRAVITY — SOLO use estos 3 archivos en la raiz del proyecto:
+
+  iniciar_VIGILOS_ANTIGRAVITY.bat   → enciende todo SIN ventanas CMD (segundo plano)
+  reiniciar_VIGILOS_ANTIGRAVITY.bat → apaga y vuelve a encender
+  apagar_VIGILOS_ANTIGRAVITY.bat    → apaga backend, frontend y bridge (use esto, no cierre ventanas)
+
+URL de la aplicacion:  http://localhost:5173
+
+Arranque en segundo plano:
+  - Los servicios corren ocultos; logs en la carpeta logs\ (backend.log, frontend.log, bridge.log)
+  - Para ver errores: abra esos archivos con el Bloc de notas
+  - Modo depuracion con ventanas CMD: scripts\iniciar_VIGILOS_ANTIGRAVITY.bat debug
+
+NO use "iniciar_vigilos.bat" (eliminado; causaba confusion).
+
+Si antes abrio VigilOS_Cloud (otra carpeta), ejecute primero:
+  apagar_VIGILOS_ANTIGRAVITY.bat
+  scripts\detener_VIGILOS_ANTIGRAVITY.bat --todo
+
+Primera vez o si falla:
+  scripts\preparar_entorno_cursor.bat

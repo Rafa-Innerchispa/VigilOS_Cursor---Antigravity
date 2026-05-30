@@ -4,6 +4,8 @@ import GuardianScreen from "./components/GuardianScreen";
 import LobbyScreen from "./components/LobbyScreen";
 import AdminDashboard from "./components/AdminDashboard";
 import ResidentPortal from "./components/ResidentPortal";
+import DeployModeGate from "./components/DeployModeGate";
+import VigilModeBanner from "./components/VigilModeBanner";
 
 export default function App() {
   const [user, setUser] = useState<any>(null);
@@ -29,12 +31,15 @@ export default function App() {
 
   if (!user) {
     return (
-      <RoleSelector
-        onLoginSuccess={(u) => {
-          localStorage.setItem("vigilos_user", JSON.stringify(u));
-          setUser(u);
-        }}
-      />
+      <DeployModeGate>
+        <VigilModeBanner />
+        <RoleSelector
+          onLoginSuccess={(u) => {
+            localStorage.setItem("vigilos_user", JSON.stringify(u));
+            setUser(u);
+          }}
+        />
+      </DeployModeGate>
     );
   }
 
@@ -54,7 +59,9 @@ export default function App() {
   };
 
   return (
+    <DeployModeGate>
     <div className="min-h-screen bg-slate-950 text-white flex flex-col">
+      <VigilModeBanner />
       {user.rol === "admin" && (
         <div className="bg-slate-900 border-b border-sky-500/20 px-4 py-2 flex flex-wrap items-center justify-between gap-4 text-xs font-semibold z-50">
           <div className="flex items-center gap-2">
@@ -109,5 +116,6 @@ export default function App() {
         {renderActiveScreen()}
       </div>
     </div>
+    </DeployModeGate>
   );
 }

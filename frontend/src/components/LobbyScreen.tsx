@@ -1,19 +1,40 @@
 import { FormEvent, useRef, useState, useEffect } from "react";
 import Webcam from "react-webcam";
 import {
+  API_BASE_URL,
+  analizarVisionCompleto,
+  AnalisisVisionResponse,
+  apiFetch,
   crearVisita,
   decisionBadgeClass,
   getHistorialVisitante,
   guardarVisitaLocal,
   NuevaVisitaResponse,
   scraperCedula,
-  uploadSnapshot,
-  UploadSnapshotResponse,
-  registrarSalida,
-  validarCedulaEcuatoriana,
   scraperPlaca,
+  validarCedulaEcuatoriana,
   getVisitaPorId,
+  confirmarIngresoGarita,
+  getTriggerWareEstado,
+  validarPlacaEcuatoriana,
+  getHistorialVehicular,
+  verificarPlacaSalida,
+  registrarSalidaVehicular,
+  buscarInvitacionPorCedula,
+  pollTriggerWare,
+  probarTriggerWare,
+  buscarHistorialGlobal,
 } from "../api";
+import { formatFechaGuayaquil } from "../lib/vigilShared";
+import { useWebcams } from "../lib/useWebcams";
+import { BRIDGE_URL, fetchHikSnapshots } from "../lib/hikvisionBridge";
+import HikvisionPanel from "./HikvisionPanel";
+import IntelligenceBadge from "./IntelligenceBadge";
+import IntelligenceModeToggle, {
+  GatewayUsedBadge,
+  VisionVerificationPanel,
+} from "./IntelligenceModeToggle";
+import VoiceMotivoInput from "./VoiceMotivoInput";
 import { Html5QrcodeScanner } from "html5-qrcode";
 
 interface LobbyScreenProps {
@@ -64,9 +85,12 @@ const translations = {
     idCam: "🪪 Cámara Cédula",
     captureFace: "Capturar Rostro",
     captureId: "Capturar Cédula",
-    analyzeBtn: "Analizar",
+    analyzeBtn: "Analizar match facial",
     analyzing: "Analizando...",
-    riskAnalysisTitle: "Análisis visual (Gemini)",
+    needBothPhotos: "Capture rostro y documento antes de analizar",
+    matchOk: "Coincidencia facial OK",
+    matchFail: "Posible persona distinta",
+    riskAnalysisTitle: "Análisis visual (match cédula ↔ rostro)",
     submitBtn: "Registrar ingreso vehicular",
     submitting: "Evaluando riesgo...",
     activeVehiclesTitle: "Vehículos Actualmente Dentro de la Urbanización",
@@ -89,6 +113,22 @@ const translations = {
     motiveHelp: "Haz clic para añadir motivos",
     historyTitle: "🕒 Historial Conductor",
     historyHelp: "Auto-completar haciendo clic en una fila",
+    vehicleExitTab: "Salida vehicular",
+    vehicleHistoryTab: "Historial vehicular",
+    vehicleExitTitle: "Autorizar salida de vehículo",
+    selectVehicle: "Seleccione vehículo dentro",
+    novedadesLabel: "Novedades observadas",
+    novedadesPlaceholder: "Choque leve, objeto sospechoso, ocupantes...",
+    personasSalida: "Personas que salen",
+    capturePlateExit: "Capturar foto placa",
+    verifyPlateExit: "Verificar placa (Gemini)",
+    authorizeExit: "Autorizar salida",
+    preRegCompanions: "Acompañantes ya validados en lobby (registrar datos)",
+    garitaModeHint:
+      "Garita: solo placa, color y cantidad de ocupantes. Cédula, fotos y riesgo se validan en lobby.",
+    partialExitOk: "Salida parcial registrada",
+    plateInvalid: "Placa inválida (ej. ABC1234)",
+    pedestrianNote: "Sin placa = solo lobby peatonal (no aparece aquí).",
   },
   en: {
     title: "Gate Control",
@@ -120,9 +160,12 @@ const translations = {
     idCam: "🪪 ID Camera",
     captureFace: "Capture Face",
     captureId: "Capture ID",
-    analyzeBtn: "Analyze",
+    analyzeBtn: "Analyze facial match",
     analyzing: "Analyzing...",
-    riskAnalysisTitle: "Visual Analysis (Gemini)",
+    needBothPhotos: "Capture face and ID document before analyzing",
+    matchOk: "Facial match OK",
+    matchFail: "Possible different person",
+    riskAnalysisTitle: "Visual analysis (ID ↔ face match)",
     submitBtn: "Register vehicle entry",
     submitting: "Evaluating risk...",
     activeVehiclesTitle: "Vehicles Currently Inside the Complex",
@@ -145,6 +188,22 @@ const translations = {
     motiveHelp: "Click to append reasons",
     historyTitle: "🕒 Driver History",
     historyHelp: "Auto-fill by clicking on a row",
+    vehicleExitTab: "Vehicle exit",
+    vehicleHistoryTab: "Vehicle history",
+    vehicleExitTitle: "Authorize vehicle exit",
+    selectVehicle: "Select vehicle inside",
+    novedadesLabel: "Observed issues",
+    novedadesPlaceholder: "Minor crash, suspicious item, occupants...",
+    personasSalida: "People exiting",
+    capturePlateExit: "Capture plate photo",
+    verifyPlateExit: "Verify plate (Gemini)",
+    authorizeExit: "Authorize exit",
+    plateInvalid: "Invalid plate (e.g. ABC1234)",
+    pedestrianNote: "No plate = lobby only (not listed here).",
+    preRegCompanions: "Companions already verified in lobby (register data)",
+    garitaModeHint:
+      "Gate: only plate, color and occupants count. ID, photos and risk are verified at the lobby.",
+    partialExitOk: "Partial exit registered",
   }
 };
 
@@ -177,14 +236,17 @@ const tipoVisitantesOpts = [
 export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   const webcamRostroRef = useRef<Webcam>(null);
   const webcamCedulaRef = useRef<Webcam>(null);
+  const webcamPlacaSalidaRef = useRef<Webcam>(null);
   const esGaritaVehicular = String(user?.rol || "").includes("garita");
+  const esGaritaSalida = String(user?.rol || "").includes("salida");
+  const esGaritaEntrada = esGaritaVehicular && !esGaritaSalida;
 
   const [lang, setLang] = useState<"es" | "en">("es");
   const t = translations[lang];
 
-  const [activeScreen, setActiveScreen] = useState<"registro" | "activos" | "esperados">(
-    esGaritaVehicular ? "esperados" : "registro",
-  );
+  const [activeScreen, setActiveScreen] = useState<
+    "registro" | "activos" | "esperados" | "salida" | "historial_vehicular"
+  >(esGaritaSalida ? "salida" : esGaritaEntrada ? "registro" : "registro");
 
   // Offline states
   const [online, setOnline] = useState<boolean>(navigator.onLine);
@@ -204,12 +266,31 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   const [buscandoCedula, setBuscandoCedula] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resultado, setResultado] = useState<NuevaVisitaResponse | null>(null);
-  const [analisisSnapshot, setAnalisisSnapshot] = useState<UploadSnapshotResponse | null>(null);
+  const [visionResult, setVisionResult] = useState<AnalisisVisionResponse | null>(null);
 
-  // Webcams
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [deviceIdRostro, setDeviceIdRostro] = useState<string>("");
-  const [deviceIdCedula, setDeviceIdCedula] = useState<string>("");
+  // New States for Expected Arrivals Lookup Modal
+  const [showSearchInvitation, setShowSearchInvitation] = useState(false);
+  const [modalSearchQuery, setModalSearchQuery] = useState("");
+  const [loadingExpectedModal, setLoadingExpectedModal] = useState(false);
+  const [allExpectedVisits, setAllExpectedVisits] = useState<any[]>([]);
+  const [buscandoCompanionIdx, setBuscandoCompanionIdx] = useState<number | null>(null);
+  const [lprSnapBase64, setLprSnapBase64] = useState<string | null>(null);
+  const [cargandoLprSnap, setCargandoLprSnap] = useState(false);
+
+  const {
+    devices,
+    deviceIdRostro,
+    setDeviceIdRostro,
+    deviceIdCedula,
+    setDeviceIdCedula,
+    cameraReady,
+    cameraError,
+    refreshDevices,
+    videoConstraintsRostro,
+    videoConstraintsCedula,
+    samePhysicalCamera,
+    showDualPanels,
+  } = useWebcams();
 
   // History, active vehicles, expected arrivals
   const [historialPrevio, setHistorialPrevio] = useState<any[]>([]);
@@ -218,6 +299,15 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   const [activeVehicles, setActiveVehicles] = useState<any[]>([]);
   const [cargandoActivos, setCargandoActivos] = useState(false);
   const [expectedArrivals, setExpectedArrivals] = useState<any[]>([]);
+  const [historialVehicular, setHistorialVehicular] = useState<any[]>([]);
+  const [vehiculoSalidaSel, setVehiculoSalidaSel] = useState<any | null>(null);
+  const [novedadesSalida, setNovedadesSalida] = useState("");
+  const [personasSalida, setPersonasSalida] = useState(1);
+  const [fotoPlacaSalida, setFotoPlacaSalida] = useState<string | null>(null);
+  const [fotoPlacaIngreso, setFotoPlacaIngreso] = useState<string | null>(null);
+  const [ingresoOkMsg, setIngresoOkMsg] = useState<string | null>(null);
+  const [verificacionSalida, setVerificacionSalida] = useState<any | null>(null);
+  const [verificandoSalida, setVerificandoSalida] = useState(false);
   const [cargandoEsperados, setCargandoEsperados] = useState(false);
   
   const [searchQuery, setSearchQuery] = useState("");
@@ -225,10 +315,16 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   // Companions count
   const [numPersonas, setNumPersonas] = useState<number>(1);
   const [acompanantesList, setAcompanantesList] = useState<any[]>([]);
+  const [acompanantesPreRegistrados, setAcompanantesPreRegistrados] =
+    useState(false);
+  const [twLoading, setTwLoading] = useState(false);
+  const [twSyncLoading, setTwSyncLoading] = useState(false);
+  const [twResult, setTwResult] = useState<any | null>(null);
+  const [twNivel, setTwNivel] = useState("ALTO");
+  const [salidaOkMsg, setSalidaOkMsg] = useState<string | null>(null);
 
   // Hikvision live preview state
-  const [hikSnaps, setHikSnaps] = useState<any>(null);
-  const [cargandoHik, setCargandoHik] = useState(false);
+  const [invitacionAviso, setInvitacionAviso] = useState<string | null>(null);
 
   const [tipoVisitante, setTipoVisitante] = useState<string>("Visitante");
 
@@ -239,6 +335,7 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   const [visitaRegistradaOriginal, setVisitaRegistradaOriginal] = useState<any | null>(null);
   const [novedadesText, setNovedadesText] = useState("");
   const [buscandoPlaca, setBuscandoPlaca] = useState(false);
+  const [placaAviso, setPlacaAviso] = useState<string | null>(null);
 
   // Auto discrepancy checker
   useEffect(() => {
@@ -296,64 +393,257 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     }
   }, [showScanner]);
 
-  const handleQrScanned = async (visitaId: string) => {
+  const aplicarVisitaParaVerificacion = (data: any) => {
+    setForm({
+      cedula: data.cedula || "",
+      nombre_visitante: data.visitor_name || "",
+      empresa_proveedor: data.empresa_proveedor || "",
+      torre: data.torre || "",
+      departamento: data.departamento || "",
+      placa: data.placa || "",
+      color_vehiculo: data.color_vehiculo || "",
+      marca_vehiculo: data.marca_vehiculo || "",
+      motivo_visita: data.motivo_visita || "",
+    });
+    if (data.tipo_visitante) setTipoVisitante(data.tipo_visitante);
+    if (data.color_vehiculo) setColorVehiculo(data.color_vehiculo);
+    if (data.cantidad_personas) setNumPersonas(data.cantidad_personas);
+    setFotoRostro(data.foto_rostro || null);
+    setFotoCedula(data.foto_cedula || null);
+    setVisitaRegistradaOriginal(data);
+    setIngresoOkMsg(null);
+    setError(null);
+
+    let acompList = [];
+    if (data.acompanantes) {
+      try {
+        acompList = JSON.parse(data.acompanantes);
+      } catch {
+        acompList = [];
+      }
+    }
+    setAcompanantesList(acompList);
+    setAcompanantesPreRegistrados(acompList.length > 0);
+  };
+
+  const cargarVisitaParaVerificacion = async (visitaId: string) => {
     setBuscandoVisita(true);
     setError(null);
     try {
       const data = await getVisitaPorId(visitaId);
-      if (data) {
-        setForm({
-          cedula: data.cedula || "",
-          nombre_visitante: data.visitor_name || "",
-          empresa_proveedor: data.empresa_proveedor || "",
-          torre: data.torre || "",
-          departamento: data.departamento || "",
-          placa: data.placa || "",
-          color_vehiculo: data.color_vehiculo || "",
-          marca_vehiculo: data.marca_vehiculo || "",
-          motivo_visita: data.motivo_visita || "",
-        });
-        if (data.tipo_visitante) {
-          setTipoVisitante(data.tipo_visitante);
-        }
-        if (data.color_vehiculo) {
-          setColorVehiculo(data.color_vehiculo);
-        }
-        if (data.cantidad_personas) {
-          setNumPersonas(data.cantidad_personas);
-        }
-        setVisitaRegistradaOriginal(data);
+      if (data.estado === "dentro") {
+        setError("Este pase ya fue usado: el vehículo ya está dentro.");
+        return;
       }
+      if (data.estado !== "esperado") {
+        setError(`Pase en estado «${data.estado}»; no se puede verificar en garita.`);
+        return;
+      }
+      aplicarVisitaParaVerificacion(data);
+      setActiveScreen("registro");
     } catch (err) {
-      setError("Error al buscar visita por código QR: " + (err instanceof Error ? err.message : "Código no encontrado"));
+      setError(
+        "Error al cargar pase: " +
+          (err instanceof Error ? err.message : "Código no encontrado"),
+      );
     } finally {
       setBuscandoVisita(false);
     }
   };
 
+  const handleQrScanned = async (visitaId: string) => {
+    let cleanId = visitaId.trim();
+    if (cleanId.startsWith("VIGILOS:")) {
+      cleanId = cleanId.substring(8);
+    }
+    await cargarVisitaParaVerificacion(cleanId);
+  };
+
+  const handleAbrirModalBuscar = async () => {
+    setShowSearchInvitation(true);
+    setModalSearchQuery("");
+    setLoadingExpectedModal(true);
+    try {
+      const resp = await apiFetch(`${API_BASE_URL}/api/v1/visita/historial`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const expected = data.filter((v: any) => v.estado === "esperado");
+        setAllExpectedVisits(expected);
+      }
+    } catch (err) {
+      console.error("Error loading expected visits:", err);
+    } finally {
+      setLoadingExpectedModal(false);
+    }
+  };
+
+  const handleModalSearchChange = async (query: string) => {
+    setModalSearchQuery(query);
+    if (query.trim().length < 2) {
+      setLoadingExpectedModal(true);
+      try {
+        const resp = await apiFetch(`${API_BASE_URL}/api/v1/visita/historial`);
+        if (resp.ok) {
+          const data = await resp.json();
+          const expected = data.filter((v: any) => v.estado === "esperado");
+          setAllExpectedVisits(expected);
+        }
+      } catch (err) {
+        console.error(err);
+      } finally {
+        setLoadingExpectedModal(false);
+      }
+      return;
+    }
+
+    setLoadingExpectedModal(true);
+    try {
+      const data = await buscarHistorialGlobal(query, "esperado");
+      setAllExpectedVisits(data.resultados || []);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingExpectedModal(false);
+    }
+  };
+
+  const consultarCedulaAcompanante = async (idx: number) => {
+    const ac = acompanantesList[idx];
+    if (!ac.cedula || ac.cedula.length < 5) return;
+    setBuscandoCompanionIdx(idx);
+    try {
+      const data = await scraperCedula(ac.cedula.trim());
+      const updated = [...acompanantesList];
+      updated[idx].nombre = data.visitor_name || updated[idx].nombre || "";
+      setAcompanantesList(updated);
+    } catch (err) {
+      console.error("Error validating companion SRI:", err);
+    } finally {
+      setBuscandoCompanionIdx(null);
+    }
+  };
+
+  const capturarFotoAcompanante = (idx: number) => {
+    const shot = webcamRostroRef.current?.getScreenshot();
+    if (shot) {
+      const updated = [...acompanantesList];
+      updated[idx].foto_rostro = shot;
+      setAcompanantesList(updated);
+    }
+  };
+
+  const cargarSnapshotLprGarita = async () => {
+    setCargandoLprSnap(true);
+    try {
+      const { data } = await fetchHikSnapshots();
+      if (data?.lpr?.base64) {
+        setLprSnapBase64(`data:image/jpeg;base64,${data.lpr.base64}`);
+      } else {
+        setLprSnapBase64(null);
+      }
+    } catch (err) {
+      console.error("Error fetching LPR snapshot:", err);
+      setLprSnapBase64(null);
+    } finally {
+      setCargandoLprSnap(false);
+    }
+  };
+
+  useEffect(() => {
+    if (esGaritaVehicular && (visitaRegistradaOriginal || activeScreen === "salida")) {
+      void cargarSnapshotLprGarita();
+    } else {
+      setLprSnapBase64(null);
+    }
+  }, [esGaritaVehicular, visitaRegistradaOriginal, activeScreen]);
+
   const consultarPlacaClick = async () => {
-    const plc = form.placa.trim();
+    const plc = form.placa.trim().toUpperCase();
     if (!plc || plc.length < 3) return;
+    if (!validarPlacaEcuatoriana(plc)) {
+      setError(t.plateInvalid);
+      return;
+    }
     setBuscandoPlaca(true);
     setError(null);
+    setPlacaAviso(null);
     try {
       const data = await scraperPlaca(plc);
-      if (data) {
-        if (data.propietario) {
-          setForm((prev) => ({
-            ...prev,
-            nombre_visitante: prev.nombre_visitante || data.propietario || "",
-            marca_vehiculo: prev.marca_vehiculo || data.marca || "",
-          }));
-        }
-        if (data.color) {
-          setColorVehiculo(data.color);
-        }
+      if (data?.valida === false) {
+        setError(data.error || t.plateInvalid);
+        return;
       }
+      if (data?.es_demo || data?.mock) {
+        setPlacaAviso(
+          data.aviso ||
+            "Consulta en modo demostración: no son datos oficiales ANT/SRI en vivo.",
+        );
+      }
+      setForm((prev) => ({
+        ...prev,
+        placa: data.placa || plc,
+        nombre_visitante: data.propietario || prev.nombre_visitante || "",
+        marca_vehiculo: data.marca
+          ? `${data.marca} ${data.modelo || ""}`.trim()
+          : prev.marca_vehiculo,
+      }));
+      if (data.color) setColorVehiculo(data.color);
     } catch (err) {
       console.error(err);
     } finally {
       setBuscandoPlaca(false);
+    }
+  };
+
+  const verificarPlacaSalidaClick = async () => {
+    if (!vehiculoSalidaSel || !fotoPlacaSalida) {
+      setError(lang === "es" ? "Seleccione vehículo y capture la placa" : "Select vehicle and capture plate");
+      return;
+    }
+    setVerificandoSalida(true);
+    setError(null);
+    try {
+      const r = await verificarPlacaSalida({
+        foto_placa: fotoPlacaSalida,
+        placa_registrada: vehiculoSalidaSel.placa,
+        color_registrado: vehiculoSalidaSel.color_vehiculo,
+      });
+      setVerificacionSalida(r);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error");
+    } finally {
+      setVerificandoSalida(false);
+    }
+  };
+
+  const autorizarSalidaVehicular = async () => {
+    if (!vehiculoSalidaSel) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const resp = await registrarSalidaVehicular({
+        visita_id: vehiculoSalidaSel.id,
+        novedades: novedadesSalida,
+        personas_salida: personasSalida,
+        foto_placa_salida: fotoPlacaSalida || undefined,
+        color_observado: colorVehiculo || vehiculoSalidaSel.color_vehiculo,
+        veredicto_visual: esGaritaVehicular ? undefined : verificacionSalida?.resumen,
+      });
+      setSalidaOkMsg(
+        (resp as { message?: string }).message ||
+          (resp as { parcial?: boolean }).parcial
+          ? t.partialExitOk
+          : "Salida registrada",
+      );
+      setVehiculoSalidaSel(null);
+      setNovedadesSalida("");
+      setFotoPlacaSalida(null);
+      setVerificacionSalida(null);
+      cargarListas();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error");
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -403,8 +693,35 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   };
 
   const handleAprobarVerificacion = async () => {
-    const finalMotivo = form.motivo_visita + (novedadesText ? ` [Novedades: ${novedadesText}]` : "");
-    await enviarIngresoConNovedades(finalMotivo, "dentro");
+    if (!visitaRegistradaOriginal?.id) {
+      setError("Escanee el QR o seleccione un vehículo en «Llegadas esperadas».");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setIngresoOkMsg(null);
+    try {
+      const r = await confirmarIngresoGarita(visitaRegistradaOriginal.id, {
+        placa_observada: form.placa || visitaRegistradaOriginal.placa,
+        color_observado: colorVehiculo || visitaRegistradaOriginal.color_vehiculo,
+        cantidad_personas_observada: numPersonas,
+        novedades: novedadesText || undefined,
+        foto_placa_observada: fotoPlacaIngreso || undefined,
+        usuario_guardia: user.nombre_completo,
+        acompanantes: acompanantesList.length > 0 ? JSON.stringify(acompanantesList) : undefined,
+      });
+      setIngresoOkMsg(r.message);
+      resetFormFields();
+      setVisitaRegistradaOriginal(null);
+      setNovedadesText("");
+      setFotoPlacaIngreso(null);
+      cargarListas();
+      setActiveScreen("activos");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error al confirmar ingreso");
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleSolicitarAutorizacion = async () => {
@@ -438,35 +755,19 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
       }
     }
 
-    navigator.mediaDevices.enumerateDevices().then((deviceList) => {
-      const videoDevs = deviceList.filter((d) => d.kind === "videoinput");
-      setDevices(videoDevs);
-      if (videoDevs.length > 0) {
-        setDeviceIdRostro(videoDevs[0].deviceId);
-        if (videoDevs.length > 1) {
-          setDeviceIdCedula(videoDevs[1].deviceId);
-        } else {
-          setDeviceIdCedula(videoDevs[0].deviceId);
-        }
-      }
-    });
-
     cargarListas();
-    fetchHikvisionSnaps();
-
-    const timer = setInterval(() => {
-      fetchHikvisionSnaps();
-    }, 10000);
-
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      clearInterval(timer);
     };
   }, []);
 
-  // Sync companions list count
+  // Sync companions list count (solo si lobby ya validó acompañantes en garita)
   useEffect(() => {
+    if (esGaritaVehicular && !acompanantesPreRegistrados) {
+      if (acompanantesList.length > 0) setAcompanantesList([]);
+      return;
+    }
     const numAcomp = Math.max(0, numPersonas - 1);
     if (numAcomp > acompanantesList.length) {
       const diff = numAcomp - acompanantesList.length;
@@ -481,20 +782,85 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     } else if (numAcomp < acompanantesList.length) {
       setAcompanantesList(acompanantesList.slice(0, numAcomp));
     }
-  }, [numPersonas]);
+  }, [numPersonas, acompanantesPreRegistrados, esGaritaVehicular]);
 
-  const fetchHikvisionSnaps = async () => {
-    setCargandoHik(true);
+  const ejecutarPruebaTriggerWare = async () => {
+    const empresa = form.empresa_proveedor.trim() || "Prueba garita";
+    setTwLoading(true);
+    setError(null);
     try {
-      const resp = await fetch("http://localhost:8080/snapshots");
-      if (resp.ok) {
-        const data = await resp.json();
-        setHikSnaps(data);
+      const data = await probarTriggerWare({
+        empresa,
+        visitante: form.nombre_visitante || "Vehículo garita",
+        nivel: twNivel,
+        conector_sugerido: "jira_issues",
+        cedula: form.cedula || undefined,
+        placa: form.placa || undefined,
+      });
+      setTwResult(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error TriggerWare");
+      setTwResult({ resumen_ui: "Falló la prueba. Revise TRIGGERWARE_TOKEN en .env y reinicie backend." });
+    } finally {
+      setTwLoading(false);
+    }
+  };
+
+  const ejecutarSyncTriggerWare = async () => {
+    setTwSyncLoading(true);
+    setError(null);
+    try {
+      const data = await pollTriggerWare();
+      setTwResult(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error sincronizando TriggerWare");
+      setTwResult({ resumen_ui: "No se pudo conectar con TriggerWare." });
+    } finally {
+      setTwSyncLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!esGaritaVehicular) return;
+    void getTriggerWareEstado()
+      .then((est) =>
+        setTwResult({
+          resumen_ui: est.triggerware_token_configurado
+            ? `TriggerWare listo (trigger «${est.trigger_name}»). Use Probar o Sincronizar.`
+            : "Sin TRIGGERWARE_TOKEN en .env: configure el token y reinicie el backend.",
+          estado: est,
+        }),
+      )
+      .catch(() => undefined);
+  }, [esGaritaVehicular]);
+
+  const cargarInvitacionPorCedula = async (cedulaVal: string) => {
+    const ced = cedulaVal.trim();
+    if (ced.length < 10) return;
+    try {
+      const r = await buscarInvitacionPorCedula(ced);
+      if (r.encontrada && r.visita) {
+        const v = r.visita;
+        setForm((prev) => ({
+          ...prev,
+          cedula: v.cedula || ced,
+          nombre_visitante: v.visitor_name || prev.nombre_visitante,
+          torre: v.torre || prev.torre,
+          departamento: v.departamento || prev.departamento,
+          placa: v.placa || prev.placa,
+          motivo_visita: v.motivo_visita || prev.motivo_visita,
+        }));
+        // if (v.placa) setTieneVehiculo(true);
+        setVisitaRegistradaOriginal(v);
+        const inv = v.residente_nombre || v.residente_email || "residente";
+        setInvitacionAviso(
+          `Invitación vigente — ${inv} · Torre ${v.torre || "?"} Depto ${v.departamento || "?"}`,
+        );
+      } else {
+        setInvitacionAviso(null);
       }
     } catch {
-      // Ignore bridge errors silently
-    } finally {
-      setCargandoHik(false);
+      setInvitacionAviso(null);
     }
   };
 
@@ -525,14 +891,24 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     setCargandoActivos(true);
     setCargandoEsperados(true);
     try {
-      const resp = await fetch(`${import.meta.env.VITE_API_BASE_URL ?? "https://vigilos-backend-818041355855.us-central1.run.app"}/api/v1/visita/historial`);
+      const resp = await apiFetch(`${API_BASE_URL}/api/v1/visita/historial`);
       if (resp.ok) {
         const data = await resp.json();
-        const inside = data.filter((v: any) => v.estado === "dentro" && v.placa);
+        const tienePlaca = (v: any) =>
+          Boolean(v.placa && String(v.placa).trim().length >= 3);
+
+        const inside = data.filter(
+          (v: any) => v.estado === "dentro" && tienePlaca(v),
+        );
         setActiveVehicles(inside);
 
-        const expected = data.filter((v: any) => v.estado === "dentro" && !v.placa && v.tipo_visitante !== "Residente");
+        const expected = data.filter(
+          (v: any) => v.estado === "esperado" && tienePlaca(v),
+        );
         setExpectedArrivals(expected);
+
+        const histVeh = await getHistorialVehicular();
+        setHistorialVehicular(histVeh);
       }
     } catch (err) {
       console.error("Error al cargar listas:", err);
@@ -542,15 +918,7 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     }
   };
 
-  const handleMarcarSalida = async (visitaId: string) => {
-    setError(null);
-    try {
-      await registrarSalida(visitaId);
-      cargarListas();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Error");
-    }
-  };
+  // handleMarcarSalida removed to prevent TS6133 unused error
 
   const fetchHistorial = async (cedulaVal: string) => {
     if (!cedulaVal || cedulaVal.length < 5) return;
@@ -571,20 +939,27 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
   };
 
   const capturarCedula = () => {
-    const shot = webcamCedulaRef.current?.getScreenshot();
+    const ref = showDualPanels ? webcamCedulaRef : webcamRostroRef;
+    const shot = ref.current?.getScreenshot();
     if (shot) setFotoCedula(shot);
   };
 
   const analizarCaptura = async () => {
-    if (!fotoRostro) {
-      setError(lang === "es" ? "Primero toma una foto del rostro" : "First take a face photo");
+    if (!fotoRostro || !fotoCedula) {
+      setError(t.needBothPhotos);
       return;
     }
     setAnalizando(true);
     setError(null);
+    setVisionResult(null);
     try {
-      const data = await uploadSnapshot(fotoRostro, "door_terminal");
-      setAnalisisSnapshot(data);
+      const data = await analizarVisionCompleto({
+        foto_rostro: fotoRostro,
+        foto_cedula: fotoCedula,
+        cedula: form.cedula || undefined,
+        empresa_proveedor: form.empresa_proveedor,
+      });
+      setVisionResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error");
     } finally {
@@ -616,7 +991,7 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
 
     // 1. Verify Driver Checksum
     const isEcuatoriano = tipoDocumento === "Cedula" || (tipoDocumento === "Licencia" && nacionalidad === "Nacional");
-    if (isEcuatoriano && form.cedula) {
+    if (!esGaritaVehicular && isEcuatoriano && form.cedula) {
       if (!validarCedulaEcuatoriana(form.cedula)) {
         setError(t.invalidChecksum);
         setLoading(false);
@@ -624,31 +999,40 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
       }
     }
 
-    // Verify Companions Checksum
-    for (const acomp of acompanantesList) {
-      const aEcu = acomp.tipo_documento === "Cedula" || (acomp.tipo_documento === "Licencia" && acomp.nacionalidad === "Nacional");
-      if (aEcu && acomp.cedula) {
-        if (!validarCedulaEcuatoriana(acomp.cedula)) {
-          setError(`${t.invalidCompanionChecksum}: ${acomp.nombre || acomp.cedula}`);
-          setLoading(false);
-          return;
+    // Acompañantes: validación de cédula solo en lobby, no en garita vehicular
+    if (!esGaritaVehicular) {
+      for (const acomp of acompanantesList) {
+        const aEcu =
+          acomp.tipo_documento === "Cedula" ||
+          (acomp.tipo_documento === "Licencia" && acomp.nacionalidad === "Nacional");
+        if (aEcu && acomp.cedula) {
+          if (!validarCedulaEcuatoriana(acomp.cedula)) {
+            setError(`${t.invalidCompanionChecksum}: ${acomp.nombre || acomp.cedula}`);
+            setLoading(false);
+            return;
+          }
         }
       }
     }
 
-    // 2. Fetch snaps from hardware bridge locally
     let snapsPayload = null;
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000);
-      const snapResp = await fetch("http://localhost:8080/snapshots", { signal: controller.signal });
-      clearTimeout(timeoutId);
-      if (snapResp.ok) {
-        snapsPayload = await snapResp.json();
+    if (!esGaritaVehicular) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2000);
+        const snapResp = await fetch(`${BRIDGE_URL}/snapshots`, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (snapResp.ok) {
+          snapsPayload = await snapResp.json();
+        }
+      } catch {
+        // fallback silently
       }
-    } catch {
-      // fallback silently
     }
+
+    const incluirAcompanantes =
+      !esGaritaVehicular ||
+      (acompanantesPreRegistrados && acompanantesList.length > 0);
 
     const payload: any = {
       cedula: form.cedula || undefined,
@@ -660,12 +1044,15 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
       color_vehiculo: colorVehiculo || undefined,
       marca_vehiculo: form.marca_vehiculo || undefined,
       motivo_visita: form.motivo_visita || undefined,
-      foto_rostro: fotoRostro ?? undefined,
-      foto_cedula: fotoCedula ?? undefined,
+      foto_rostro: esGaritaVehicular ? undefined : fotoRostro ?? undefined,
+      foto_cedula: esGaritaVehicular ? undefined : fotoCedula ?? undefined,
 
       tipo_visitante: tipoVisitante,
       cantidad_personas: numPersonas,
-      acompanantes: acompanantesList.length > 0 ? JSON.stringify(acompanantesList) : undefined,
+      acompanantes:
+        incluirAcompanantes && acompanantesList.length > 0
+          ? JSON.stringify(acompanantesList)
+          : undefined,
       tipo_garita: getGateLabel(user.rol),
       usuario_guardia: user.nombre_completo,
       hardware_snapshots: snapsPayload || undefined,
@@ -746,9 +1133,10 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     setForm(initialForm);
     setFotoRostro(null);
     setFotoCedula(null);
-    setAnalisisSnapshot(null);
+    setVisionResult(null);
     setHistorialPrevio([]);
     setAcompanantesList([]);
+    setAcompanantesPreRegistrados(false);
     setTipoVisitante("Visitante");
     setColorVehiculo("");
     setNumPersonas(1);
@@ -759,16 +1147,19 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     if (!ced || ced.length < 5) return;
     setBuscandoCedula(true);
     setError(null);
+    setInvitacionAviso(null);
     try {
       const data = await scraperCedula(ced);
       setForm((prev) => ({
         ...prev,
-        nombre_visitante: prev.nombre_visitante || data.visitor_name || "",
+        nombre_visitante: data.visitor_name || prev.nombre_visitante || "",
         empresa_proveedor: prev.empresa_proveedor || data.company || "",
       }));
       await fetchHistorial(ced);
+      await cargarInvitacionPorCedula(ced);
     } catch {
       await fetchHistorial(ced);
+      await cargarInvitacionPorCedula(ced);
     } finally {
       setBuscandoCedula(false);
     }
@@ -810,6 +1201,12 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
     setForm({ ...form, motivo_visita: updated });
   };
 
+  const appendMotivoVoz = (texto: string) => {
+    const prev = form.motivo_visita ? form.motivo_visita.trim() : "";
+    const updated = prev ? `${prev}. ${texto}` : texto;
+    setForm({ ...form, motivo_visita: updated });
+  };
+
   const filteredActiveVehicles = activeVehicles.filter(v => {
     const q = searchQuery.toLowerCase();
     return (
@@ -844,9 +1241,91 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
       )}
 
       {esGaritaVehicular && (
-        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 text-center text-xs text-amber-100 max-w-5xl mx-auto w-full">
-          <strong>Garita vehicular:</strong> el QR lo genera recepción/residente en lobby.
-          Escanea el pase, valida placa/color/ocupantes y aprueba el ingreso (no registres desde cero).
+        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 text-center text-xs text-amber-100 max-w-5xl mx-auto w-full space-y-1">
+          <p>
+            <strong>Garita vehicular:</strong> el QR lo genera recepción/residente en lobby.
+            Escanea el pase, valida placa/color/ocupantes y aprueba el ingreso (no registres desde cero).
+          </p>
+          <p className="text-amber-200/80">{t.garitaModeHint}</p>
+        </div>
+      )}
+
+      {esGaritaVehicular && (
+        <div className="max-w-5xl mx-auto w-full px-4 pt-3">
+          <div className="rounded-xl border border-violet-500/30 bg-violet-500/5 p-3 space-y-2">
+            <p className="text-[10px] font-bold text-violet-300 uppercase tracking-wider">
+              TriggerWare (prueba desde garita)
+            </p>
+            <p className="text-[9px] text-slate-500">
+              «Probar» inserta alerta en SQLite y hace poll; «Sincronizar» solo poll. Misma API que en lobby.
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={twNivel}
+                onChange={(e) => setTwNivel(e.target.value)}
+                className="rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-[10px] text-white"
+              >
+                <option value="BAJO">Riesgo BAJO</option>
+                <option value="MEDIO">Riesgo MEDIO</option>
+                <option value="ALTO">Riesgo ALTO</option>
+              </select>
+              <button
+                type="button"
+                disabled={twLoading}
+                onClick={() => void ejecutarPruebaTriggerWare()}
+                className="rounded-lg bg-violet-600 py-2 text-[10px] font-bold text-white hover:bg-violet-500 disabled:opacity-50"
+              >
+                {twLoading ? "Probando…" : "⚡ Probar"}
+              </button>
+              <button
+                type="button"
+                disabled={twSyncLoading}
+                onClick={() => void ejecutarSyncTriggerWare()}
+                className="col-span-2 rounded-lg bg-indigo-600 py-2 text-[10px] font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {twSyncLoading ? "Sync…" : "🔄 Sincronizar TriggerWare"}
+              </button>
+            </div>
+            {twResult?.resumen_ejecutivo && (
+              <div className="text-[10px] text-violet-100 leading-snug border border-violet-500/30 rounded-lg p-3 bg-slate-950/60 space-y-2">
+                <p className="font-bold text-violet-300">
+                  {twResult.resumen_ejecutivo.mensaje_corto}
+                </p>
+                <ul className="space-y-1.5">
+                  {(twResult.resumen_ejecutivo.pasos || []).map((p: any) => (
+                    <li key={p.paso} className="flex gap-2">
+                      <span>{p.ok ? "✅" : "⚠️"}</span>
+                      <span>
+                        <strong>{p.titulo}:</strong> {p.detalle}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {twResult.ultimas_alertas?.length > 0 && (
+                  <p className="text-slate-400 border-t border-white/10 pt-2">
+                    Última alerta: {twResult.ultimas_alertas[0].visitante} ·{" "}
+                    {twResult.ultimas_alertas[0].nivel_riesgo} · id{" "}
+                    <span className="font-mono">{twResult.ultimas_alertas[0].id?.slice(0, 8)}…</span>
+                  </p>
+                )}
+                <p className="text-slate-500">
+                  Jira: {twResult.resumen_ejecutivo.donde_ver_jira}
+                </p>
+              </div>
+            )}
+            {twResult?.resumen_ui && !twResult?.resumen_ejecutivo && (
+              <p className="text-[10px] text-violet-200 leading-snug border border-violet-500/20 rounded-lg p-2 bg-slate-950/50">
+                {twResult.resumen_ui}
+              </p>
+            )}
+            <p className="text-[9px] text-slate-500 leading-snug">
+              <strong>Probar:</strong> mismo flujo que un visitante de riesgo ALTO en lobby (inserta en{" "}
+              <code className="text-violet-300">security_alerts</code> + poll).{" "}
+              <strong>Sincronizar:</strong> poll a TriggerWare para ver deltas/workflows (Jira, etc.). Requiere{" "}
+              TRIGGERWARE_TOKEN, trigger en el panel y custom connector apuntando al túnel (
+              <code className="text-violet-300">/api/v1/triggerware/security-alerts</code>).
+            </p>
+          </div>
         </div>
       )}
 
@@ -887,12 +1366,14 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
       {/* Tabs */}
       <div className="max-w-5xl w-full mx-auto px-4 mt-4">
         <div className="flex border-b border-white/10">
+          {esGaritaEntrada && (
           <button
             onClick={() => setActiveScreen("registro")}
             className={`py-2 px-4 font-bold text-sm border-b-2 transition-all ${activeScreen === "registro" ? "border-sky-500 text-sky-400" : "border-transparent text-slate-400 hover:text-slate-200"}`}
           >
             {t.registerTab}
           </button>
+          )}
           <button
             onClick={() => {
               setActiveScreen("activos");
@@ -907,12 +1388,13 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
               </span>
             )}
           </button>
+          {esGaritaEntrada && (
           <button
             onClick={() => {
               setActiveScreen("esperados");
               cargarListas();
             }}
-            className={`py-2 px-4 font-bold text-sm border-b-2 transition-all flex items-center gap-2 ${activeScreen === "esperados" ? "border-sky-500 text-sky-400" : "border-transparent text-slate-400 hover:text-slate-200"}`}
+            className={`py-2 px-4 font-bold text-sm border-b-2 transition-all flex items-center gap-2 ${activeScreen === "esperados" ? "border-amber-500 text-amber-400" : "border-transparent text-slate-400 hover:text-slate-200"}`}
           >
             <span>{t.expectedTab}</span>
             {expectedArrivals.length > 0 && (
@@ -921,6 +1403,29 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
               </span>
             )}
           </button>
+          )}
+          {esGaritaVehicular && (
+          <button
+            onClick={() => {
+              setActiveScreen("salida");
+              cargarListas();
+            }}
+            className={`py-2 px-4 font-bold text-sm border-b-2 transition-all ${activeScreen === "salida" ? "border-rose-500 text-rose-400" : "border-transparent text-slate-400 hover:text-slate-200"}`}
+          >
+            {t.vehicleExitTab}
+          </button>
+          )}
+          {esGaritaVehicular && (
+          <button
+            onClick={() => {
+              setActiveScreen("historial_vehicular");
+              cargarListas();
+            }}
+            className={`py-2 px-4 font-bold text-sm border-b-2 transition-all ${activeScreen === "historial_vehicular" ? "border-teal-500 text-teal-400" : "border-transparent text-slate-400 hover:text-slate-200"}`}
+          >
+            {t.vehicleHistoryTab}
+          </button>
+          )}
         </div>
       </div>
 
@@ -951,43 +1456,152 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                   </div>
                 </div>
 
-                {/* QR Scanner button */}
-                <div className="flex gap-2">
+                {/* QR Scanner and Lookup buttons */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => setShowScanner(true)}
-                    className="flex-1 py-3 px-4 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg flex items-center justify-center gap-2 border border-indigo-500/25 cursor-pointer transition-all"
+                    className="py-3 px-4 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg flex items-center justify-center gap-2 border border-indigo-500/25 cursor-pointer transition-all"
                   >
-                    <span>📷</span> Escanear Pase QR de Invitado
+                    <span>📷</span> {lang === "es" ? "Escanear Pase QR" : "Scan QR Pass"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAbrirModalBuscar}
+                    className="py-3 px-4 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white shadow-lg flex items-center justify-center gap-2 border border-white/10 cursor-pointer transition-all"
+                  >
+                    <span>🔍</span> {lang === "es" ? "Buscar Invitación / Pase" : "Search Invitation"}
                   </button>
                 </div>
 
-                {/* Driver / Vehicle data */}
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1 font-semibold">
-                      {t.plateLabel} *
-                    </label>
-                    <div className="flex gap-1">
-                      <input
-                        type="text"
-                        value={form.placa}
-                        onChange={(e) => setForm({ ...form, placa: e.target.value.toUpperCase() })}
-                        placeholder="GYE-1234"
-                        required
-                        className="flex-1 rounded-xl border border-white/10 bg-slate-900 px-2.5 py-2 text-xs outline-none text-white min-w-0"
-                      />
+                {error && (
+                  <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
+                    {error}
+                  </p>
+                )}
+
+                {ingresoOkMsg && (
+                  <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+                    {ingresoOkMsg}
+                  </p>
+                )}
+
+                {esGaritaVehicular && !visitaRegistradaOriginal && (
+                  <p className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2">
+                    Escanee el QR del pase o elija «Verificar ingreso» en Llegadas esperadas. Los datos y fotos vienen del lobby; aquí solo verifica placa, color y ocupantes.
+                  </p>
+                )}
+
+                {visitaRegistradaOriginal && (
+                  <div className="rounded-2xl border border-sky-500/30 bg-sky-950/30 p-4 space-y-4">
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <h3 className="text-sm font-bold text-sky-300">Pase cargado — verificación visual</h3>
+                        <p className="text-[10px] text-slate-400 mt-0.5">
+                          {visitaRegistradaOriginal.visitor_name} · {visitaRegistradaOriginal.empresa_proveedor} · Torre {visitaRegistradaOriginal.torre} {visitaRegistradaOriginal.departamento}
+                        </p>
+                      </div>
                       <button
                         type="button"
-                        onClick={consultarPlacaClick}
-                        disabled={buscandoPlaca}
-                        className="bg-sky-600 hover:bg-sky-500 px-2.5 rounded-xl text-xs font-bold text-white border border-sky-500 disabled:opacity-50 h-[38px] flex items-center justify-center"
+                        onClick={() => {
+                          setVisitaRegistradaOriginal(null);
+                          setFotoPlacaIngreso(null);
+                        }}
+                        className="text-[10px] text-slate-500 hover:text-white"
                       >
-                        {buscandoPlaca ? "..." : "🔍"}
+                        Cancelar
                       </button>
                     </div>
-                  </div>
 
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      {visitaRegistradaOriginal.foto_rostro && (
+                        <div>
+                          <p className="text-[9px] uppercase text-slate-500 mb-1">Rostro (lobby)</p>
+                          <img src={visitaRegistradaOriginal.foto_rostro} alt="Rostro registrado" className="w-full max-h-36 object-cover rounded-lg border border-white/10" />
+                        </div>
+                      )}
+                      {visitaRegistradaOriginal.foto_cedula && (
+                        <div>
+                          <p className="text-[9px] uppercase text-slate-500 mb-1">Documento (lobby)</p>
+                          <img src={visitaRegistradaOriginal.foto_cedula} alt="Cédula registrada" className="w-full max-h-36 object-cover rounded-lg border border-white/10" />
+                        </div>
+                      )}
+                    </div>
+
+                    {(visitaRegistradaOriginal.acompanantes_detalle?.length > 0) && (
+                      <div className="space-y-2">
+                        <p className="text-[10px] font-bold text-slate-300 uppercase">Acompañantes registrados en lobby</p>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          {visitaRegistradaOriginal.acompanantes_detalle.map((ac: any, i: number) => (
+                            <div key={i} className="rounded-lg bg-slate-950/60 border border-white/10 p-2 text-[11px]">
+                              <p className="font-semibold text-white">{ac.nombre || "Acompañante"}</p>
+                              <p className="text-slate-400 font-mono">{ac.cedula || "—"}</p>
+                              {(ac.foto_rostro || ac.foto_cedula) && (
+                                <div className="grid grid-cols-2 gap-1 mt-1">
+                                  {ac.foto_rostro && <img src={ac.foto_rostro} alt="" className="rounded max-h-16 object-cover" />}
+                                  {ac.foto_cedula && <img src={ac.foto_cedula} alt="" className="rounded max-h-16 object-cover" />}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {esGaritaVehicular && (
+                      <div className="rounded-xl border border-white/10 bg-black p-3 space-y-3">
+                        <div className="flex justify-between items-center text-[10px] text-teal-400 font-bold uppercase">
+                          <span>Cámara LPR Hikvision (192.168.1.10)</span>
+                          <button
+                            type="button"
+                            onClick={() => void cargarSnapshotLprGarita()}
+                            disabled={cargandoLprSnap}
+                            className="text-[9px] text-sky-400 bg-sky-400/10 px-2 py-0.5 rounded border border-sky-400/20 hover:bg-sky-400/20"
+                          >
+                            {cargandoLprSnap ? "Cargando..." : "↻ Recargar"}
+                          </button>
+                        </div>
+                        <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
+                          {lprSnapBase64 ? (
+                            <img src={lprSnapBase64} alt="Placa Hikvision" className="w-full h-full object-cover" />
+                          ) : (
+                            <div className="absolute inset-0 flex flex-col items-center justify-center text-[10px] text-slate-500 p-2 text-center">
+                              {cargandoLprSnap ? (
+                                <p className="animate-pulse">Consultando cámara LPR...</p>
+                              ) : (
+                                <>
+                                  <p>Sin señal o Bridge offline</p>
+                                  <p className="text-[9px] text-slate-600 mt-1">Conecte el Bridge local (8081) para ver la cámara 192.168.1.10</p>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!lprSnapBase64}
+                          onClick={() => {
+                            if (lprSnapBase64) setFotoPlacaIngreso(lprSnapBase64);
+                          }}
+                          className="w-full rounded-lg bg-teal-600 py-2 text-xs font-bold text-white disabled:opacity-50"
+                        >
+                          Usar captura de LPR (192.168.1.10)
+                        </button>
+
+                        {fotoPlacaIngreso && (
+                          <div className="border-t border-white/5 pt-2.5">
+                            <p className="text-[9px] text-emerald-400 uppercase font-semibold mb-1">Foto de placa seleccionada:</p>
+                            <img src={fotoPlacaIngreso} alt="Placa Observada" className="max-h-24 rounded border border-white/10 mx-auto" />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Driver / Vehicle data — oculto en garita si ya hay pase */}
+                {!(esGaritaVehicular && visitaRegistradaOriginal) && (
+                <div className="grid gap-4 sm:grid-cols-2">
                   {/* Document selector */}
                   <div className="grid grid-cols-3 gap-2">
                     <div className="col-span-1">
@@ -1022,6 +1636,69 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                         </button>
                       </div>
                     </div>
+
+                    {/* Perfil del Visitante box inside the grid */}
+                    {historialPrevio.length > 0 && (() => {
+                      const lastWithPhotos = historialPrevio.find(h => h.foto_rostro || h.foto_cedula);
+                      if (!lastWithPhotos) return null;
+                      return (
+                        <div className="col-span-3 mt-2 p-2.5 rounded-xl border border-white/5 bg-slate-950/40 text-left">
+                          <h4 className="text-[10px] uppercase font-bold text-slate-400 mb-1.5">Perfil Histórico del Visitante</h4>
+                          <div className="flex gap-2">
+                            {lastWithPhotos.foto_rostro && (
+                              <div className="flex-1">
+                                <p className="text-[8px] text-slate-500 mb-0.5 uppercase">Rostro Anterior</p>
+                                <img
+                                  src={lastWithPhotos.foto_rostro}
+                                  alt="Rostro histórico"
+                                  className="w-full h-16 object-cover rounded-lg border border-white/10"
+                                />
+                              </div>
+                            )}
+                            {lastWithPhotos.foto_cedula && (
+                              <div className="flex-1">
+                                <p className="text-[8px] text-slate-500 mb-0.5 uppercase">Cédula Anterior</p>
+                                <img
+                                  src={lastWithPhotos.foto_cedula}
+                                  alt="Cédula histórica"
+                                  className="w-full h-16 object-cover rounded-lg border border-white/10"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Placa */}
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1 font-semibold">
+                      {t.plateLabel} *
+                    </label>
+                    <div className="flex gap-1">
+                      <input
+                        type="text"
+                        value={form.placa}
+                        onChange={(e) => setForm({ ...form, placa: e.target.value.toUpperCase() })}
+                        placeholder="GYE-1234"
+                        required
+                        className="flex-1 rounded-xl border border-white/10 bg-slate-900 px-2.5 py-2 text-xs outline-none text-white min-w-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={consultarPlacaClick}
+                        disabled={buscandoPlaca}
+                        className="bg-sky-600 hover:bg-sky-500 px-2.5 rounded-xl text-xs font-bold text-white border border-sky-500 disabled:opacity-50 h-[38px] flex items-center justify-center"
+                      >
+                        {buscandoPlaca ? "..." : "🔍"}
+                      </button>
+                    </div>
+                    {placaAviso && (
+                      <p className="text-[9px] text-amber-300/90 mt-1 leading-snug">
+                        {placaAviso}
+                      </p>
+                    )}
                   </div>
 
                   <Field
@@ -1088,6 +1765,19 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                     )}
                   </div>
                 </div>
+                )}
+
+                {esGaritaVehicular && visitaRegistradaOriginal && (
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1 font-semibold">{t.plateLabel} (observada)</label>
+                    <input
+                      type="text"
+                      value={form.placa}
+                      onChange={(e) => setForm({ ...form, placa: e.target.value.toUpperCase() })}
+                      className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                )}
 
                 {/* Color Selector */}
                 <div>
@@ -1110,6 +1800,20 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
 
                 {/* Occupants count & details */}
                 <div className="rounded-xl border border-white/10 bg-slate-900/40 p-4 space-y-4">
+                  {esGaritaVehicular && numPersonas > 1 && (
+                    <label className="flex items-start gap-2 text-[11px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={acompanantesPreRegistrados}
+                        onChange={(e) => {
+                          setAcompanantesPreRegistrados(e.target.checked);
+                          if (!e.target.checked) setAcompanantesList([]);
+                        }}
+                        className="mt-0.5"
+                      />
+                      <span>{t.preRegCompanions}</span>
+                    </label>
+                  )}
                   <div className="flex items-center justify-between">
                     <div>
                       <span className="text-xs font-bold text-slate-200 block">{t.occupantsLabel}</span>
@@ -1136,7 +1840,8 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                     </div>
                   </div>
 
-                  {acompanantesList.length > 0 && (
+                  {acompanantesList.length > 0 &&
+                    (!esGaritaVehicular || acompanantesPreRegistrados) && (
                     <div className="space-y-3 border-t border-white/5 pt-3">
                       <p className="text-xs font-bold text-slate-300">{t.companionsLabel}</p>
                       {acompanantesList.map((acomp, idx) => (
@@ -1174,14 +1879,24 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
 
                             <div>
                               <label className="block text-[9px] text-slate-400 mb-0.5">Documento</label>
-                              <input
-                                type="text"
-                                required
-                                value={acomp.cedula}
-                                onChange={(e) => handleCompanionChange(idx, "cedula", e.target.value.replace(/[^\w]/g, ""))}
-                                placeholder="0912345678"
-                                className="w-full rounded bg-slate-900 border border-white/10 px-2 py-1 text-xs text-white outline-none"
-                              />
+                              <div className="flex gap-1">
+                                <input
+                                  type="text"
+                                  required
+                                  value={acomp.cedula}
+                                  onChange={(e) => handleCompanionChange(idx, "cedula", e.target.value.replace(/[^\w]/g, ""))}
+                                  placeholder="0912345678"
+                                  className="w-full rounded bg-slate-900 border border-white/10 px-2 py-1 text-xs text-white outline-none font-mono"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={buscandoCompanionIdx === idx}
+                                  onClick={() => void consultarCedulaAcompanante(idx)}
+                                  className="bg-sky-600 hover:bg-sky-500 px-2.5 rounded text-xs font-bold text-white disabled:opacity-50 flex items-center justify-center border border-sky-500"
+                                >
+                                  {buscandoCompanionIdx === idx ? "..." : "🔍"}
+                                </button>
+                              </div>
                             </div>
                           </div>
 
@@ -1250,7 +1965,10 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
 
                 {/* Motive & Predefined Motives */}
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1 font-semibold">{t.motiveLabel}</label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs text-slate-400 font-semibold">{t.motiveLabel}</label>
+                    <VoiceMotivoInput lang={lang} onText={appendMotivoVoz} disabled={loading} />
+                  </div>
                   <textarea
                     value={form.motivo_visita}
                     onChange={(e) => setForm({ ...form, motivo_visita: e.target.value })}
@@ -1319,11 +2037,27 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                   </div>
                 )}
 
-                {/* Webcams */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {!esGaritaVehicular && cameraError && (
+                  <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200 space-y-2">
+                    <p>No se pudo usar la cámara: {cameraError}</p>
+                    <button
+                      type="button"
+                      onClick={() => refreshDevices()}
+                      className="rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white"
+                    >
+                      Permitir cámara de nuevo
+                    </button>
+                  </div>
+                )}
+                {!esGaritaVehicular && (
+                <div
+                  className={`grid grid-cols-1 gap-4 ${showDualPanels ? "md:grid-cols-2" : ""}`}
+                >
                   <div className="rounded-xl overflow-hidden border border-white/10 bg-black p-3 space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400">{t.faceCam}</span>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                        {showDualPanels ? t.faceCam : "📷 Cámara"}
+                      </span>
                       {devices.length > 1 && (
                         <select
                           value={deviceIdRostro}
@@ -1339,14 +2073,17 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                       )}
                     </div>
                     <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
-                      <Webcam
-                        key={deviceIdRostro}
-                        ref={webcamRostroRef}
-                        audio={false}
-                        screenshotFormat="image/jpeg"
-                        videoConstraints={{ deviceId: deviceIdRostro ? { exact: deviceIdRostro } : undefined }}
-                        className="w-full h-full object-cover"
-                      />
+                      {cameraReady && (
+                        <Webcam
+                          key={`rostro-${deviceIdRostro}`}
+                          ref={webcamRostroRef}
+                          audio={false}
+                          screenshotFormat="image/jpeg"
+                          videoConstraints={videoConstraintsRostro}
+                          mirrored
+                          className="w-full h-full object-cover"
+                        />
+                      )}
                     </div>
                     <div className="flex gap-2">
                       <button
@@ -1356,67 +2093,134 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                       >
                         {t.captureFace}
                       </button>
+                      {!showDualPanels && (
+                        <button
+                          type="button"
+                          onClick={capturarCedula}
+                          className="flex-1 rounded-lg bg-teal-600 py-1.5 text-xs font-semibold hover:bg-teal-500 text-white"
+                        >
+                          {t.captureId}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={analizarCaptura}
-                        disabled={analizando || !fotoRostro}
+                        disabled={analizando || !fotoRostro || !fotoCedula}
                         className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold hover:bg-indigo-500 text-white"
                       >
                         {analizando ? t.analyzing : t.analyzeBtn}
                       </button>
                     </div>
+                    {showDualPanels && samePhysicalCamera && (
+                      <p className="text-[10px] text-amber-400">
+                        Elija cámaras distintas en cada selector para ver dos vistas en vivo.
+                      </p>
+                    )}
                   </div>
 
-                  <div className="rounded-xl overflow-hidden border border-white/10 bg-black p-3 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-teal-400">{t.idCam}</span>
-                      {devices.length > 1 && (
-                        <select
-                          value={deviceIdCedula}
-                          onChange={(e) => setDeviceIdCedula(e.target.value)}
-                          className="text-[9px] bg-slate-900 border border-white/10 rounded px-1 py-0.5 text-white max-w-[110px]"
-                        >
-                          {devices.map((device, i) => (
-                            <option key={device.deviceId} value={device.deviceId}>
-                              {device.label || `Cam ${i + 1}`}
-                            </option>
-                          ))}
-                        </select>
-                      )}
+                  {showDualPanels && (
+                    <div className="rounded-xl overflow-hidden border border-white/10 bg-black p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-teal-400">
+                          {t.idCam}
+                        </span>
+                        {devices.length > 1 && (
+                          <select
+                            value={deviceIdCedula}
+                            onChange={(e) => setDeviceIdCedula(e.target.value)}
+                            className="text-[9px] bg-slate-900 border border-white/10 rounded px-1 py-0.5 text-white max-w-[110px]"
+                          >
+                            {devices.map((device, i) => (
+                              <option key={device.deviceId} value={device.deviceId}>
+                                {device.label || `Cam ${i + 1}`}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
+                        {cameraReady && (
+                          <Webcam
+                            key={`cedula-${deviceIdCedula}`}
+                            ref={webcamCedulaRef}
+                            audio={false}
+                            screenshotFormat="image/jpeg"
+                            videoConstraints={videoConstraintsCedula}
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={capturarCedula}
+                        className="w-full rounded-lg bg-teal-600 py-1.5 text-xs font-semibold hover:bg-teal-500 text-white"
+                      >
+                        {t.captureId}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={analizarCaptura}
+                        disabled={analizando || !fotoRostro || !fotoCedula}
+                        className="w-full rounded-lg bg-indigo-600 py-1.5 text-xs font-semibold hover:bg-indigo-500 disabled:opacity-50 text-white"
+                      >
+                        {analizando ? t.analyzing : t.analyzeBtn}
+                      </button>
                     </div>
-                    <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
-                      <Webcam
-                        key={deviceIdCedula}
-                        ref={webcamCedulaRef}
-                        audio={false}
-                        screenshotFormat="image/jpeg"
-                        videoConstraints={{ deviceId: deviceIdCedula ? { exact: deviceIdCedula } : undefined }}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={capturarCedula}
-                      className="w-full rounded-lg bg-teal-600 py-1.5 text-xs font-semibold hover:bg-teal-500 text-white"
-                    >
-                      {t.captureId}
-                    </button>
-                  </div>
+                  )}
                 </div>
+                )}
 
-                {analisisSnapshot && (
-                  <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 text-xs text-indigo-200">
-                    <p className="font-bold mb-1">{t.riskAnalysisTitle}</p>
-                    <p>Riesgo: {analisisSnapshot.analisis_riesgo.score_riesgo}/100 — {analisisSnapshot.analisis_riesgo.recomendacion}</p>
-                    <p className="text-slate-400 mt-1">{analisisSnapshot.analisis_riesgo.observaciones}</p>
+                {!esGaritaVehicular && (fotoRostro || fotoCedula) && (
+                  <div className="grid grid-cols-2 gap-2">
+                    {fotoRostro && (
+                      <div className="space-y-1">
+                        <p className="text-[10px] text-slate-500">👤 Rostro</p>
+                        <img src={fotoRostro} alt="Rostro" className="w-full max-h-32 object-cover rounded-xl border border-white/10" />
+                      </div>
+                    )}
+                    {fotoCedula && (
+                      <div className="space-y-1">
+                        <p className="text-[10px] text-slate-500">🪪 Documento</p>
+                        <img src={fotoCedula} alt="Cédula" className="w-full max-h-32 object-cover rounded-xl border border-white/10" />
+                      </div>
+                    )}
                   </div>
                 )}
 
-                {error && (
-                  <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
-                    {error}
+                {!esGaritaVehicular && visionResult && (
+                  <div className={`rounded-xl border p-3 text-xs ${
+                    visionResult.veredicto === "acceso"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-100"
+                  }`}>
+                    <p className="font-bold mb-1">{t.riskAnalysisTitle}</p>
+                    <GatewayUsedBadge
+                      gateway={visionResult.gateway_inteligencia}
+                      fuentes={visionResult.fuentes}
+                    />
+                    <p className="mt-2">{visionResult.resumen}</p>
+                    <p className="mt-1">
+                      {visionResult.match_facial?.mismo_individuo !== false ? t.matchOk : t.matchFail}
+                      {" · "}
+                      {lang === "es" ? "Confianza" : "Confidence"}: {visionResult.match_facial?.confianza ?? 0}%
+                    </p>
+                    {visionResult.match_facial?.observaciones && (
+                      <p className="text-slate-400 mt-1">{visionResult.match_facial.observaciones}</p>
+                    )}
+                    <VisionVerificationPanel
+                      verificacion={visionResult.verificacion}
+                      serpFlags={visionResult.serp_flags}
+                    />
+                  </div>
+                )}
+
+                {invitacionAviso && (
+                  <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+                    {invitacionAviso}
                   </p>
                 )}
+
+
 
                 {buscandoCedula && (
                   <p className="text-xs text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded-lg px-3 py-2">
@@ -1499,6 +2303,72 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                       </div>
                     </div>
 
+                    {/* Companions Validation */}
+                    {acompanantesList.length > 0 && (
+                      <div className="space-y-3 border border-white/5 bg-slate-950/40 p-3.5 rounded-xl text-left">
+                        <p className="text-[10px] uppercase font-bold text-slate-400 font-semibold">Verificación de Acompañantes ({acompanantesList.length})</p>
+                        <div className="space-y-3">
+                          {acompanantesList.map((ac, idx) => (
+                            <div key={idx} className="p-2.5 rounded-lg bg-slate-900 border border-white/5 space-y-2">
+                              <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                  <label className="block text-[9px] text-slate-500 uppercase font-semibold mb-0.5">Identificación</label>
+                                  <div className="flex gap-1">
+                                    <input
+                                      type="text"
+                                      value={ac.cedula || ""}
+                                      onChange={(e) => handleCompanionChange(idx, "cedula", e.target.value.replace(/[^\w]/g, ""))}
+                                      placeholder="Cédula / Documento"
+                                      className="w-full rounded bg-slate-950 border border-white/10 px-2 py-1 text-xs outline-none text-white font-mono"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={buscandoCompanionIdx === idx}
+                                      onClick={() => void consultarCedulaAcompanante(idx)}
+                                      className="bg-sky-600 hover:bg-sky-500 px-2.5 rounded text-xs font-bold text-white disabled:opacity-50 flex items-center justify-center border border-sky-500"
+                                    >
+                                      {buscandoCompanionIdx === idx ? "..." : "🔍"}
+                                    </button>
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="block text-[9px] text-slate-500 uppercase font-semibold mb-0.5">Nombre Completo</label>
+                                  <input
+                                    type="text"
+                                    value={ac.nombre || ""}
+                                    onChange={(e) => handleCompanionChange(idx, "nombre", e.target.value)}
+                                    placeholder="Nombre del Acompañante"
+                                    className="w-full rounded bg-slate-950 border border-white/10 px-2 py-1 text-xs outline-none text-white"
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-3 pt-1.5 border-t border-white/5">
+                                <button
+                                  type="button"
+                                  onClick={() => capturarFotoAcompanante(idx)}
+                                  className="px-2 py-1 bg-teal-600 hover:bg-teal-500 text-white rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  📷 {ac.foto_rostro ? "Cambiar Foto" : "Tomar Foto"}
+                                </button>
+                                {ac.foto_rostro ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <img
+                                      src={ac.foto_rostro}
+                                      alt="Acompañante"
+                                      className="w-8 h-8 object-cover rounded border border-white/10"
+                                    />
+                                    <span className="text-[9px] text-emerald-400 font-semibold">Capturada</span>
+                                  </div>
+                                ) : (
+                                  <span className="text-[9px] text-slate-500">Sin foto</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Novedades box */}
                     <div>
                       <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Registro de Novedades (Discrepancias)</label>
@@ -1531,6 +2401,10 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                       </button>
                     </div>
                   </div>
+                ) : esGaritaVehicular ? (
+                  <p className="text-xs text-slate-500 text-center py-2">
+                    Cargue un pase (QR o esperados) para verificar el ingreso.
+                  </p>
                 ) : (
                   <button
                     type="submit"
@@ -1545,59 +2419,12 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
               {resultado && <RiskCardPanel resultado={resultado} lang={lang} />}
             </div>
 
-            {/* Hikvision preview column */}
+            {!esGaritaVehicular && (
             <div className="space-y-6">
-              <div className="rounded-2xl border border-white/10 bg-slate-900 p-5 space-y-4">
-                <div className="flex items-center justify-between border-b border-white/5 pb-2">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-sky-400">📹 Cámaras de Red (Túnel Local)</h2>
-                  <button
-                    onClick={fetchHikvisionSnaps}
-                    disabled={cargandoHik}
-                    className="text-[10px] text-sky-400 border border-sky-400/20 bg-sky-400/5 px-2 py-1 rounded hover:bg-sky-400/10"
-                  >
-                    {cargandoHik ? "..." : "🔄"}
-                  </button>
-                </div>
-
-                <div className="space-y-4">
-                  {/* Camera LPR */}
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between items-center text-[10px] text-slate-400">
-                      <span>🚗 Garita Vehicular (LPR)</span>
-                      <span className="text-[9px] font-mono bg-slate-950 px-1 py-0.5 rounded">192.168.1.10</span>
-                    </div>
-                    <div className="relative aspect-video rounded-xl overflow-hidden border border-white/10 bg-black flex items-center justify-center text-xs text-slate-500">
-                      {hikSnaps && hikSnaps.lpr?.base64 ? (
-                        <img src={`data:image/jpeg;base64,${hikSnaps.lpr.base64}`} className="w-full h-full object-cover" />
-                      ) : (
-                        <div className="text-center p-3">
-                          <p>📷 No Signal</p>
-                          <p className="text-[9px] text-slate-600 mt-1">Local stream offline</p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Camera Door */}
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between items-center text-[10px] text-slate-400">
-                      <span>👤 Lobby Peatonal (Portero)</span>
-                      <span className="text-[9px] font-mono bg-slate-950 px-1 py-0.5 rounded">192.168.1.11</span>
-                    </div>
-                    <div className="relative aspect-video rounded-xl overflow-hidden border border-white/10 bg-black flex items-center justify-center text-xs text-slate-500">
-                      {hikSnaps && hikSnaps.puerta?.base64 ? (
-                        <img src={`data:image/jpeg;base64,${hikSnaps.puerta.base64}`} className="w-full h-full object-cover" />
-                      ) : (
-                        <div className="text-center p-3">
-                          <p>📷 No Signal</p>
-                          <p className="text-[9px] text-slate-600 mt-1">Local stream offline</p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <IntelligenceModeToggle compact />
+              <HikvisionPanel pollMs={5000} />
             </div>
+            )}
           </div>
         ) : activeScreen === "activos" ? (
           /* Active Vehicles Tab */
@@ -1657,10 +2484,15 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                           </td>
                           <td className="px-4 py-3 text-right">
                             <button
-                              onClick={() => handleMarcarSalida(v.id)}
+                              onClick={() => {
+                                setVehiculoSalidaSel(v);
+                                setPersonasSalida(v.cantidad_personas || 1);
+                                setColorVehiculo(v.color_vehiculo || "");
+                                setActiveScreen("salida");
+                              }}
                               className="bg-rose-600/15 border border-rose-500/30 hover:bg-rose-600 hover:text-white px-2.5 py-1 rounded text-[10px] font-bold transition-all text-rose-400"
                             >
-                              {t.markExitBtn}
+                              {t.vehicleExitTab}
                             </button>
                           </td>
                         </tr>
@@ -1671,14 +2503,23 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
               </div>
             )}
           </div>
-        ) : (
+        ) : activeScreen === "esperados" ? (
           /* Expected vehicular arrivals */
           <div className="bg-slate-900 border border-white/10 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/5 pb-3">
               <div>
                 <h2 className="text-lg font-bold text-white">{t.expectedVehiclesTitle}</h2>
-                <p className="text-xs text-slate-400 mt-0.5">Control de ingresos agendados o pre-registrados en garitas peatonal/lobby.</p>
+                <p className="text-xs text-slate-400 mt-0.5">{t.pedestrianNote}</p>
               </div>
+              {esGaritaEntrada && (
+                <button
+                  type="button"
+                  onClick={() => setShowScanner(true)}
+                  className="py-2 px-3 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white"
+                >
+                  📷 Escanear QR
+                </button>
+              )}
 
               <input
                 type="text"
@@ -1699,6 +2540,8 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                   <thead className="text-[10px] uppercase bg-white/5 text-slate-400">
                     <tr>
                       <th scope="col" className="px-4 py-2.5">Conductor esperado</th>
+                      <th scope="col" className="px-4 py-2.5">Placa</th>
+                      <th scope="col" className="px-4 py-2.5">Color / Marca</th>
                       <th scope="col" className="px-4 py-2.5">Cédula</th>
                       <th scope="col" className="px-4 py-2.5">Empresa</th>
                       <th scope="col" className="px-4 py-2.5">Destino</th>
@@ -1712,6 +2555,10 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                       return (
                         <tr key={v.id} className="hover:bg-white/5 transition-colors">
                           <td className="px-4 py-3 font-semibold text-white">{v.visitor_name || "S/N"}</td>
+                          <td className="px-4 py-3 font-mono text-sky-400 font-bold">{v.placa}</td>
+                          <td className="px-4 py-3 text-slate-300">
+                            {[v.color_vehiculo, v.marca_vehiculo].filter(Boolean).join(" · ") || "—"}
+                          </td>
                           <td className="px-4 py-3 font-mono text-slate-400">{v.cedula || "—"}</td>
                           <td className="px-4 py-3">{v.empresa_proveedor}</td>
                           <td className="px-4 py-3 font-medium text-slate-200">{v.torre ? `${v.torre} - ${v.departamento}` : v.departamento || "—"}</td>
@@ -1723,25 +2570,11 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
                           </td>
                           <td className="px-4 py-3 text-right">
                             <button
-                              onClick={() => {
-                                setForm({
-                                  cedula: v.cedula || "",
-                                  nombre_visitante: v.visitor_name || "",
-                                  empresa_proveedor: v.empresa_proveedor || "",
-                                  torre: v.torre || "",
-                                  departamento: v.departamento || "",
-                                  placa: v.placa || "",
-                                  color_vehiculo: v.color_vehiculo || "",
-                                  marca_vehiculo: v.marca_vehiculo || "",
-                                  motivo_visita: v.motivo_visita || "",
-                                });
-                                setTipoVisitante(v.tipo_visitante || "Visitante");
-                                setColorVehiculo(v.color_vehiculo || "");
-                                setActiveScreen("registro");
-                              }}
+                              type="button"
+                              onClick={() => void cargarVisitaParaVerificacion(v.id)}
                               className="bg-sky-600/15 border border-sky-500/30 hover:bg-sky-600 hover:text-white px-2.5 py-1 rounded text-[10px] font-bold transition-all text-sky-400"
                             >
-                              Seleccionar
+                              Verificar ingreso
                             </button>
                           </td>
                         </tr>
@@ -1752,7 +2585,232 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
               </div>
             )}
           </div>
-        )}
+        ) : activeScreen === "salida" ? (
+          <div className="bg-slate-900 border border-white/10 rounded-2xl p-5 space-y-4">
+            <h2 className="text-lg font-bold text-white">{t.vehicleExitTitle}</h2>
+            <p className="text-xs text-slate-400">{t.selectVehicle}</p>
+            <div className="grid sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto">
+              {activeVehicles.map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => {
+                    setVehiculoSalidaSel(v);
+                    setPersonasSalida(v.cantidad_personas || 1);
+                    setColorVehiculo(v.color_vehiculo || "");
+                  }}
+                  className={`text-left p-3 rounded-xl border text-xs ${
+                    vehiculoSalidaSel?.id === v.id
+                      ? "border-rose-500 bg-rose-500/10"
+                      : "border-white/10 hover:bg-white/5"
+                  }`}
+                >
+                  <div className="font-bold text-white">{v.placa}</div>
+                  <div className="text-slate-400">{v.visitor_name}</div>
+                </button>
+              ))}
+            </div>
+            {salidaOkMsg && (
+              <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+                {salidaOkMsg}
+              </p>
+            )}
+            {vehiculoSalidaSel && (
+              <div className="space-y-3 border-t border-white/10 pt-4">
+                <p className="text-sm text-sky-300 font-bold">
+                  {vehiculoSalidaSel.placa} — {vehiculoSalidaSel.visitor_name}
+                  {vehiculoSalidaSel.cantidad_personas > 1 && (
+                    <span className="text-slate-400 font-normal">
+                      {" "}
+                      · {vehiculoSalidaSel.cantidad_personas} dentro
+                    </span>
+                  )}
+                </p>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.colorLabel}</label>
+                  <div className="flex flex-wrap gap-2">
+                    {coloresVehiculoOpts.map((opt) => (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        onClick={() => setColorVehiculo(opt.label)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${opt.class} ${
+                          colorVehiculo === opt.label ? "ring-2 ring-sky-500" : "opacity-70"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {/* 1. Camera Input section */}
+                {!esGaritaVehicular ? (
+                  <>
+                    <div className="rounded-xl border border-white/10 bg-black p-2">
+                      {cameraReady && (
+                        <Webcam
+                          key={`salida-placa-${deviceIdCedula}`}
+                          ref={webcamPlacaSalidaRef}
+                          audio={false}
+                          screenshotFormat="image/jpeg"
+                          videoConstraints={videoConstraintsCedula}
+                          className="w-full max-h-36 object-cover rounded-lg"
+                        />
+                      )}
+                    </div>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      className="text-[10px] text-slate-400"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        const reader = new FileReader();
+                        reader.onload = () => setFotoPlacaSalida(String(reader.result));
+                        reader.readAsDataURL(f);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const shot = webcamPlacaSalidaRef.current?.getScreenshot();
+                        if (shot) setFotoPlacaSalida(shot);
+                      }}
+                      className="rounded-lg bg-teal-600 px-3 py-2 text-xs font-bold text-white"
+                    >
+                      {t.capturePlateExit}
+                    </button>
+                  </>
+                ) : (
+                  <div className="rounded-xl border border-white/10 bg-black p-3 space-y-3 text-left">
+                    <div className="flex justify-between items-center text-[10px] text-teal-400 font-bold uppercase">
+                      <span>Cámara LPR Hikvision (192.168.1.10)</span>
+                      <button
+                        type="button"
+                        onClick={() => void cargarSnapshotLprGarita()}
+                        disabled={cargandoLprSnap}
+                        className="text-[9px] text-sky-400 bg-sky-400/10 px-2 py-0.5 rounded border border-sky-400/20 hover:bg-sky-400/20"
+                      >
+                        {cargandoLprSnap ? "Cargando..." : "↻ Recargar"}
+                      </button>
+                    </div>
+                    <div className="relative aspect-video bg-slate-950 rounded-lg overflow-hidden border border-white/5">
+                      {lprSnapBase64 ? (
+                        <img src={lprSnapBase64} alt="Placa Hikvision Salida" className="w-full h-full object-cover" />
+                      ) : (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center text-[10px] text-slate-500 p-2 text-center">
+                          {cargandoLprSnap ? (
+                            <p className="animate-pulse">Consultando cámara LPR...</p>
+                          ) : (
+                            <>
+                              <p>Sin imagen</p>
+                              <p className="text-[9px] text-slate-600 mt-1">Conecte el Bridge local (8081) para ver la cámara 192.168.1.10</p>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!lprSnapBase64}
+                      onClick={() => {
+                        if (lprSnapBase64) setFotoPlacaSalida(lprSnapBase64);
+                      }}
+                      className="w-full rounded-lg bg-teal-600 py-2 text-xs font-bold text-white disabled:opacity-50"
+                    >
+                      Usar captura de LPR (192.168.1.10)
+                    </button>
+                  </div>
+                )}
+
+                {/* 2. Photo preview and verification */}
+                {fotoPlacaSalida && (
+                  <div className="border border-white/5 p-2.5 rounded-lg bg-slate-950/60">
+                    <p className="text-[9px] text-emerald-400 uppercase font-semibold mb-1">Foto de placa seleccionada:</p>
+                    <img src={fotoPlacaSalida} alt="placa" className="max-h-24 rounded border border-white/10 mx-auto" />
+                  </div>
+                )}
+
+                {!esGaritaVehicular && fotoPlacaSalida && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={verificandoSalida || !fotoPlacaSalida}
+                      onClick={verificarPlacaSalidaClick}
+                      className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50"
+                    >
+                      {verificandoSalida ? "..." : t.verifyPlateExit}
+                    </button>
+                    {verificacionSalida && (
+                      <p className="text-xs text-indigo-200 bg-indigo-500/10 p-2 rounded border border-indigo-500/30 text-left">
+                        {verificacionSalida.resumen}
+                      </p>
+                    )}
+                  </>
+                )}
+
+                <label className="block text-xs text-slate-400">{t.novedadesLabel}</label>
+                <textarea
+                  value={novedadesSalida}
+                  onChange={(e) => setNovedadesSalida(e.target.value)}
+                  placeholder={t.novedadesPlaceholder}
+                  className="w-full rounded-xl border border-white/10 bg-slate-950 p-2 text-xs text-white min-h-[60px]"
+                />
+                <label className="block text-xs text-slate-400">{t.personasSalida}</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={vehiculoSalidaSel.cantidad_personas || 1}
+                  value={personasSalida}
+                  onChange={(e) => setPersonasSalida(Number(e.target.value))}
+                  className="w-24 rounded-xl border border-white/10 bg-slate-950 px-2 py-1 text-xs text-white"
+                />
+                <p className="text-[10px] text-slate-500">
+                  Puede registrar salida parcial: si salen menos personas, el vehículo sigue dentro.
+                </p>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={autorizarSalidaVehicular}
+                  className="w-full rounded-xl bg-rose-600 py-3 text-sm font-bold text-white"
+                >
+                  {loading ? "..." : t.authorizeExit}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : activeScreen === "historial_vehicular" ? (
+          <div className="bg-slate-900 border border-white/10 rounded-2xl p-5 overflow-x-auto">
+            <h2 className="text-lg font-bold text-white mb-3">{t.vehicleHistoryTab}</h2>
+            <table className="w-full text-xs text-left">
+              <thead className="bg-white/5 text-slate-400 uppercase text-[10px]">
+                <tr>
+                  <th className="p-2">Placa</th>
+                  <th className="p-2">Conductor</th>
+                  <th className="p-2">Marca</th>
+                  <th className="p-2">Color</th>
+                  <th className="p-2">Ingreso</th>
+                  <th className="p-2">Salida</th>
+                  <th className="p-2">Estado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {historialVehicular.map((h) => (
+                  <tr key={h.id} className="border-t border-white/5">
+                    <td className="p-2 font-mono text-sky-400">{h.placa}</td>
+                    <td className="p-2">{h.visitor_name}</td>
+                    <td className="p-2">{h.marca_vehiculo || "—"}</td>
+                    <td className="p-2">{h.color_vehiculo || "—"}</td>
+                    <td className="p-2 text-slate-400">{h.timestamp ? formatFechaGuayaquil(h.timestamp) : "—"}</td>
+                    <td className="p-2 text-slate-400">{h.fecha_salida ? formatFechaGuayaquil(h.fecha_salida) : "—"}</td>
+                    <td className="p-2">{h.estado}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
       {showScanner && (
         <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-white/10 rounded-2xl p-6 max-w-sm w-full space-y-4 shadow-2xl relative text-white">
@@ -1776,6 +2834,88 @@ export default function LobbyScreen({ user, onBack }: LobbyScreenProps) {
             <p className="text-[10px] text-slate-500 text-center leading-relaxed">
               Muestra el código QR recibido en el correo frente a la cámara o sube un screenshot de tu celular.
             </p>
+          </div>
+        </div>
+      )}
+
+      {showSearchInvitation && (
+        <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-white/10 rounded-2xl p-6 max-w-lg w-full space-y-4 shadow-2xl relative text-white max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                <span>🔍</span> Buscar Invitación / Pase Esperado
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowSearchInvitation(false)}
+                className="text-slate-400 hover:text-white text-xs font-bold bg-white/5 border border-white/10 rounded-lg px-2.5 py-1"
+              >
+                ✕ Cerrar
+              </button>
+            </div>
+
+            <div className="relative">
+              <input
+                type="text"
+                value={modalSearchQuery}
+                onChange={(e) => void handleModalSearchChange(e.target.value)}
+                placeholder="Buscar por nombre, cédula o placa..."
+                className="w-full rounded-xl border border-white/10 bg-slate-950 px-4 py-2.5 text-xs outline-none focus:border-sky-500 text-white"
+              />
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-[250px]">
+              {loadingExpectedModal ? (
+                <div className="text-center py-10 animate-pulse text-xs text-sky-400">
+                  Buscando invitaciones...
+                </div>
+              ) : allExpectedVisits.length === 0 ? (
+                <div className="text-center py-10 text-xs text-slate-500 italic">
+                  No se encontraron pases esperados.
+                </div>
+              ) : (
+                allExpectedVisits.map((v) => (
+                  <div
+                    key={v.id}
+                    onClick={() => {
+                      cargarVisitaParaVerificacion(v.id);
+                      setShowSearchInvitation(false);
+                    }}
+                    className="p-3 rounded-xl border border-white/5 bg-slate-950/60 hover:bg-slate-800/80 hover:border-sky-500/30 cursor-pointer transition-all text-left space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <strong className="text-xs text-white font-semibold">
+                        {v.visitor_name || "Invitado sin nombre"}
+                      </strong>
+                      <span className="text-[9px] uppercase tracking-wider bg-sky-500/10 text-sky-400 border border-sky-500/20 px-1.5 py-0.5 rounded font-bold">
+                        {v.tipo_visitante || "Invitado"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
+                      <div>
+                        <span className="text-slate-500">Documento: </span>
+                        <span className="font-mono text-slate-300">{v.cedula || "—"}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Placa: </span>
+                        <span className="font-mono text-sky-400 font-bold">{v.placa || "Peatonal"}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Destino: </span>
+                        <span className="text-slate-300">Torre {v.torre} Dpto {v.departamento}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Motivo: </span>
+                        <span className="text-slate-300 truncate max-w-[120px] inline-block align-bottom">
+                          {v.motivo_visita || "—"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1884,6 +3024,17 @@ function RiskCardPanel({ resultado, lang }: { resultado: NuevaVisitaResponse; la
       <p className="text-xs leading-relaxed text-slate-200 bg-black/30 rounded-xl p-3 border border-white/5">
         {resultado.reporte_guardia}
       </p>
+
+      <IntelligenceBadge
+        fuente={card?.reporte_fuente}
+        gateway={
+          resultado.gateway_inteligencia === "direct"
+            ? "direct"
+            : card?.reporte_fuente === "aiml_api"
+              ? "api.aimlapi.com"
+              : undefined
+        }
+      />
 
       <p className="text-[10px] text-slate-500">
         ID: {card?.visita_id} · {resultado.tipo_garita}
